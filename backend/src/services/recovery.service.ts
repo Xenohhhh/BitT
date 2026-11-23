@@ -9,25 +9,50 @@ import {
 
 import { sendEngineRequest } from "../engine/engine.client.js";
 
+interface EngineAddResult {
+  torrentId: number;
+  added: boolean;
+  alreadyExists: boolean;
+}
+
 function isObject(
   value: unknown
 ): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function getNewEngineId(response: unknown): number {
+function getEngineAddResult(
+  response: unknown
+): EngineAddResult {
+  if (!isObject(response)) {
+    throw new Error("Invalid add_torrent response from engine");
+  }
+
+  const {
+    success,
+    torrentId,
+    added,
+    alreadyExists
+  } = response;
+
   if (
-    !isObject(response) ||
-    response.success !== true ||
-    typeof response.torrentId !== "number" ||
-    !Number.isInteger(response.torrentId) ||
-    response.torrentId < 0 ||
-    response.torrentId > 0xFFFFFFFF
+    success !== true ||
+    typeof torrentId !== "number" ||
+    !Number.isInteger(torrentId) ||
+    torrentId < 0 ||
+    torrentId > 0xFFFFFFFF ||
+    typeof added !== "boolean" ||
+    typeof alreadyExists !== "boolean" ||
+    added === alreadyExists
   ) {
     throw new Error("Invalid add_torrent response from engine");
   }
 
-  return response.torrentId;
+  return {
+    torrentId,
+    added,
+    alreadyExists
+  };
 }
 
 function validateCommandResponse(
@@ -42,7 +67,7 @@ function validateCommandResponse(
 async function recoverTorrent(
   torrent: TorrentRecord
 ): Promise<void> {
-  let newEngineId: number | undefined;
+  let engineResult: EngineAddResult | undefined;
 
   try {
     // Re-add the torrent to the newly started engine.
@@ -54,9 +79,11 @@ async function recoverTorrent(
       }
     );
 
-    newEngineId = getNewEngineId(addResponse);
+    engineResult = getEngineAddResult(addResponse);
 
-    // Store the newly assigned engine ID.
+    const newEngineId = engineResult.torrentId;
+
+    // Store the assigned engine ID.
     const updated = updateEngineId(
       torrent.id,
       newEngineId
@@ -85,27 +112,36 @@ async function recoverTorrent(
     }
 
     console.info(
-      `[Recovery] Restored "${torrent.name}" (engine ID: ${newEngineId}, desired state: ${torrent.desired_state})`
+      `[Recovery] Restored "${torrent.name}" (engine ID: ${newEngineId}, added: ${engineResult.added}, already exists: ${engineResult.alreadyExists}, desired state: ${torrent.desired_state})`
     );
   } catch (error) {
-    // Do not remove the engine handle here.
-    //
-    // The engine response does not tell us whether the returned
-    // handle was newly created or already existed. Removing it
-    // could accidentally affect another recovered torrent.
-    //
-    // Leave the handle untouched and clear this record's
-    // database mapping. Any orphaned handle will be discarded
-    // when the engine process is restarted.
+    // Remove the engine handle only if this recovery operation
+    // actually created it. Never remove a reused handle.
+    if (engineResult?.added === true) {
+      try {
+        await sendEngineRequest(
+          "remove_torrent",
+          {
+            torrentId: engineResult.torrentId
+          }
+        );
 
-    if (newEngineId !== undefined) {
+        console.warn(
+          `[Recovery] Removed newly created engine handle ${engineResult.torrentId} after recovery failed`
+        );
+      } catch (cleanupError) {
+        console.error(
+          `[Recovery] Failed to remove newly created engine handle ${engineResult.torrentId}:`,
+          cleanupError
+        );
+      }
+    } else if (engineResult?.alreadyExists === true) {
       console.warn(
-        `[Recovery] Torrent "${torrent.name}" failed after receiving engine ID ${newEngineId}. The engine handle was left untouched because ownership could not be confirmed.`
+        `[Recovery] Left existing engine handle ${engineResult.torrentId} untouched`
       );
     }
 
-    // Keep the permanent SQLite record, but mark it as
-    // not currently registered in the engine.
+    // Keep the permanent SQLite record, but clear its engine mapping.
     clearEngineId(torrent.id);
 
     console.error(
