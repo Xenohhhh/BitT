@@ -16,32 +16,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  
   codeql:
-    name: CodeQL Analysis
+    name: CodeQL Analysis (${{ matrix.language }})
     runs-on: windows-2022
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: c-cpp
+            build-mode: manual
+          - language: javascript-typescript
+            build-mode: none
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: backend/package-lock.json
-
-      - name: Install backend dependencies
-        working-directory: backend
-        run: npm ci
-
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@v4
         with:
-          languages: cpp, javascript-typescript
-          build-mode: manual
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
 
       - name: Configure C++ engine
+        if: matrix.language == 'c-cpp'
         shell: pwsh
         run: |
           cmake -S engine -B engine/build -A x64 `
@@ -49,10 +49,12 @@ jobs:
             -DVCPKG_TARGET_TRIPLET=x64-windows
 
       - name: Build C++ engine for analysis
+        if: matrix.language == 'c-cpp'
         run: cmake --build engine/build --config Release --parallel
 
       - name: Perform CodeQL analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@v4
+
 
   dependency-audit:
     name: npm Dependency Audit

@@ -119,6 +119,9 @@ target_link_libraries(torrent_duplicate_test
         LibtorrentRasterbar::torrent-rasterbar
 )
 
+if(WIN32)
+    add_compile_definitions(_WIN32_WINNT=0x0A00)
+endif()
 
 include(CTest)
 

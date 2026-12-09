@@ -219,3 +219,52 @@ backend/data/
 # Logs
 *.log
 # End
+.git/
+
+# ==============================
+# C++ Engine - Build Directories
+# ==============================
+engine/build/
+engine/build-*/
+
+# Compiled executables and binaries
+engine/src/*.exe
+engine/src/*.dll
+engine/src/*.lib
+engine/src/*.pdb
+engine/src/*.obj
+
+# CMake generated files
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+Makefile
+
+# vcpkg
+vcpkg_installed/
+**/vcpkg_installed/
+
+# ==============================
+# Node.js / Frontend / Backend
+# ==============================
+node_modules/
+dist/
+build/
+coverage/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# ==============================
+# IDE / OS
+# ==============================
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
