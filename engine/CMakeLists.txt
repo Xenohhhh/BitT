@@ -118,3 +118,26 @@ target_link_libraries(torrent_duplicate_test
     PRIVATE
         LibtorrentRasterbar::torrent-rasterbar
 )
+
+
+include(CTest)
+
+# Register self-contained tests with CTest.
+# Tests requiring local torrent fixtures or a database are intentionally excluded.
+if(BUILD_TESTING)
+    add_test(
+        NAME libtorrent_smoke
+        COMMAND $<TARGET_FILE:libtorrent_smoke>
+    )
+
+    add_test(
+        NAME torrent_manager_lifecycle
+        COMMAND $<TARGET_FILE:torrent_manager_test>
+    )
+
+    set_tests_properties(
+        libtorrent_smoke
+        torrent_manager_lifecycle
+        PROPERTIES TIMEOUT 30
+    )
+endif()
