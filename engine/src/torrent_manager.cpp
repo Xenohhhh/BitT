@@ -173,7 +173,7 @@ nlohmann::json TorrentManager::getTorrentStatus(
     // 1. Find the torrent.
     lt::torrent_handle handle = findTorrent(torrentId);
 
-    // 2. Retrieve its current status.
+    // 2. Retrieve current libtorrent statistics.
     lt::torrent_status status = handle.status();
 
     // 3. Convert libtorrent state into a readable string.
@@ -214,16 +214,29 @@ nlohmann::json TorrentManager::getTorrentStatus(
     const bool paused =
         (status.flags & lt::torrent_flags::paused) != lt::torrent_flags_t{};
 
-    // 5. Return structured status with the same unsigned ID.
+    // 5. Return live torrent statistics.
     return {
         {"torrentId", torrentId},
         {"name", status.name},
         {"state", state},
         {"paused", paused},
+
+        // Progress
         {"progress", status.progress},
         {"downloaded", status.total_done},
         {"total", status.total},
-        {"connectedPeers", status.num_peers}};
+
+        // Transfer statistics (bytes per second)
+        {"downloadRate", status.download_rate},
+        {"uploadRate", status.upload_rate},
+
+        // Peer statistics
+        {"connectedPeers", status.num_peers},
+        {"connectedSeeds", status.num_seeds},
+
+        // Wanted data
+        {"totalWanted", status.total_wanted},
+        {"totalWantedDone", status.total_wanted_done}};
 }
 
 // Pause an existing torrent.

@@ -1,6 +1,9 @@
 
 import type { Request, Response, NextFunction } from "express";
 import { addTorrent, getAllTorrents, getTorrent, resumeTorrent, pauseTorrent, removeTorrent } from "../services/torrent.service.js";
+import {
+    getAllTorrentStatistics
+} from "../services/statistics.service.js";
 
 export async function createTorrent(
     req: Request,
@@ -20,19 +23,25 @@ export async function createTorrent(
     }
 }
 
-export async function listTorrents(req: Request, res: Response, next: NextFunction): Promise<void> {
+
+export async function listTorrents(
+    req: Request,
+    res: Response,
+    next: NextFunction
+): Promise<void> {
     try {
-        const torrent = await getAllTorrents();
+        const torrents = await getAllTorrentStatistics();
 
         res.status(200).json({
             success: true,
-            count: torrent.length,
-            data: torrent
+            count: torrents.length,
+            data: torrents
         });
     } catch (error) {
         next(error);
     }
 }
+
 
 export async function getTorrentById(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {

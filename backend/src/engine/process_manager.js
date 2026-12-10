@@ -16,7 +16,7 @@ const ENGINE_EXECUTABLE =
   process.env.ENGINE_EXECUTABLE_PATH ||
   path.join(
     ENGINE_DIR,
-    "build-observability",
+    "build-vcpkg2",
     "Release",
     "tcp_server.exe"
   );
