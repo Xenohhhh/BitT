@@ -1,37 +1,122 @@
+import { useEffect, useState } from 'react'
 
-import { useEffect } from 'react'
-import type { TorrentWithStatistics } from '../types/torrent.types'
+import type {
+  TorrentWithStatistics,
+} from '../types/torrent.types'
+
+export type TorrentConnectionState =
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'disconnected'
 
 interface UseTorrentEventsOptions {
   onUpdate: (torrents: TorrentWithStatistics[]) => void
   onError?: () => void
 }
 
+const RECONNECT_DELAY = 3000
+
 export function useTorrentEvents({
   onUpdate,
   onError,
 }: UseTorrentEventsOptions) {
+  const [connectionState, setConnectionState] =
+    useState<TorrentConnectionState>('connecting')
+
+  const [lastUpdatedAt, setLastUpdatedAt] =
+    useState<number | null>(null)
+
   useEffect(() => {
-    const eventSource = new EventSource('/api/torrents/events')
+    let eventSource: EventSource | null = null
 
-    eventSource.addEventListener('torrents', event => {
-      try {
-        const torrents = JSON.parse(
-          (event as MessageEvent).data,
-        ) as TorrentWithStatistics[]
+    let reconnectTimer:
+      ReturnType<typeof setTimeout> | null = null
 
-        onUpdate(torrents)
-      } catch (error) {
-        console.error('Failed to parse torrent SSE event:', error)
+    let disposed = false
+
+    function connect() {
+      if (disposed) return
+
+      eventSource?.close()
+
+      const source = new EventSource(
+        '/api/torrents/events',
+      )
+
+      eventSource = source
+
+      source.onopen = () => {
+        if (disposed || eventSource !== source) return
+
+        setConnectionState('connected')
       }
-    })
 
-    eventSource.onerror = () => {
-      onError?.()
+      source.addEventListener('torrents', event => {
+        if (disposed || eventSource !== source) return
+
+        try {
+          const torrents: unknown = JSON.parse(
+            (event as MessageEvent).data,
+          )
+
+          if (!Array.isArray(torrents)) {
+            throw new Error(
+              'Invalid torrent event payload',
+            )
+          }
+
+          onUpdate(
+            torrents as TorrentWithStatistics[],
+          )
+
+          setLastUpdatedAt(Date.now())
+          setConnectionState('connected')
+        } catch (error) {
+          console.error(
+            'Failed to parse torrent SSE event:',
+            error,
+          )
+        }
+      })
+
+      source.onerror = () => {
+        if (disposed || eventSource !== source) return
+
+        // Stop native reconnection.
+        source.close()
+        eventSource = null
+
+        setConnectionState('reconnecting')
+
+        // Prevent duplicate reconnect timers.
+        if (reconnectTimer === null) {
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null
+            connect()
+          }, RECONNECT_DELAY)
+        }
+
+        onError?.()
+      }
     }
+
+    connect()
 
     return () => {
-      eventSource.close()
+      disposed = true
+
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer)
+      }
+
+      eventSource?.close()
+      eventSource = null
     }
   }, [onUpdate, onError])
+
+  return {
+    connectionState,
+    lastUpdatedAt,
+  }
 }

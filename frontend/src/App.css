@@ -233,3 +233,156 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+
+/* Actual torrent engine states */
+
+.status-pill.status-downloading,
+.status-pill.status-metadata {
+  background: rgba(59, 130, 246, 0.15);
+  color: #83aaff;
+}
+
+.status-pill.status-seeding,
+.status-pill.status-finished {
+  background: rgba(34, 197, 94, 0.12);
+  color: #8ebfa5;
+}
+
+.status-pill.status-checking {
+  background: rgba(139, 92, 246, 0.12);
+  color: #b5a4df;
+}
+
+.status-pill.status-queued,
+.status-pill.status-unavailable {
+  background: rgba(148, 163, 184, 0.12);
+  color: #92969f;
+}
+
+.status-pill.status-error {
+  background: rgba(239, 68, 68, 0.12);
+  color: #e78a8a;
+}
+
+.status-pill .status-dot {
+  background-color: currentColor;
+  flex-shrink: 0;
+}
+
+.status-pill {
+  white-space: nowrap;
+}
+
+/* Peer and seed statistics */
+
+.peer-count {
+  color: #a5b4c8;
+}
+
+.seed-count {
+  color: #8ebfa5;
+}
+
+.peer-count,
+.seed-count {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Aggregate transfer statistics */
+
+.bottom-bar .aggregate-download {
+  color: #83aaff;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bottom-bar .aggregate-upload {
+  color: #8ebfa5;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Live torrent details */
+
+.details-section-heading {
+  margin-top: 20px;
+  margin-bottom: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #2a303b;
+  color: #e2e8f0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.details-modal {
+  max-height: 85vh;
+  overflow-y: auto;
+}
+
+.details-modal .detail-row {
+  font-variant-numeric: tabular-nums;
+}
+
+.details-modal .download-speed {
+  color: #83aaff;
+}
+
+.details-modal .upload-speed {
+  color: #8ebfa5;
+}
+
+.details-modal .detail-row code {
+  overflow-wrap: anywhere;
+}
+
+/* SSE connection indicators */
+
+.status-dot.connection-connecting {
+  background: #83aaff;
+  animation: connection-pulse 1.5s infinite;
+}
+
+.status-dot.connection-connected {
+  background: #34b99b;
+}
+
+.status-dot.connection-reconnecting {
+  background: #e5b563;
+  animation: connection-pulse 1.5s infinite;
+}
+
+.status-dot.connection-disconnected {
+  background: #e78a8a;
+}
+
+@keyframes connection-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.35;
+  }
+}
+/* Stale statistics warning */
+
+.stale-statistics-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border: 1px solid rgba(229, 181, 99, 0.25);
+  border-radius: 6px;
+  background: rgba(229, 181, 99, 0.08);
+  color: #e5b563;
+  font-size: 13px;
+}
+
+.statistics-age {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}

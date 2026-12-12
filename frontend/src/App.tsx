@@ -19,6 +19,10 @@ import type {
   TorrentDetails,
 } from './features/torrents/types/torrent.types'
 
+import {
+  getTorrentDisplayStatus,
+} from './features/torrents/utils/torrent.status'
+
 import { useTorrentEvents } from './features/torrents/hooks/useTorrentEvents'
 
 type Filter = 'all' | 'active' | 'paused'
@@ -40,19 +44,71 @@ function App() {
     useState<TorrentDetails | null>(null)
   const [showDetails, setShowDetails] = useState(false)
 
+  const liveSelectedTorrent = useMemo(() => {
+    if (!selectedTorrent) {
+      return null
+    }
+
+    return torrents.find(
+      torrent => torrent.id === selectedTorrent.id,
+    ) ?? null
+  }, [torrents, selectedTorrent])
+
   // Handle incoming SSE updates.
   const handleTorrentUpdate = useCallback(
     (updatedTorrents: TorrentWithStatistics[]) => {
       setTorrents(updatedTorrents)
-      setError('')
+      setLoading(false)
+
+      setError(previous =>
+        previous === 'Unable to connect to the BitT backend.'
+          ? ''
+          : previous,
+      )
     },
     [],
   )
 
   // Establish the SSE connection.
-  useTorrentEvents({
+  const { connectionState, lastUpdatedAt } = useTorrentEvents({
     onUpdate: handleTorrentUpdate,
   })
+
+  const [currentTime, setCurrentTime] = useState(Date.now)
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setCurrentTime(Date.now())
+    }, 1000)
+
+    return () => clearInterval(timer)
+  }, [])
+
+  const statisticsAge = lastUpdatedAt === null
+    ? null
+    : Math.max(0, currentTime - lastUpdatedAt)
+
+  const statisticsStale =
+    connectionState !== 'connected' ||
+    statisticsAge === null ||
+    statisticsAge > 5000
+
+  const connectionLabels = {
+    connecting: 'Connecting',
+    connected: 'Live updates connected',
+    reconnecting: 'Reconnecting',
+    disconnected: 'Disconnected',
+  }
+
+  const connectionLabel =
+    connectionState === 'connected' && statisticsStale
+      ? 'Waiting for statistics'
+      : connectionLabels[connectionState]
+
+  const connectionClass =
+    connectionState === 'connected' && statisticsStale
+      ? 'connection-reconnecting'
+      : `connection-${connectionState}`
 
   // Load initial torrent data.
   async function loadTorrents() {
@@ -104,6 +160,29 @@ function App() {
       t => t.desired_state === 'paused',
     ).length,
   }), [torrents])
+
+  const aggregateStats = useMemo(() => {
+    return torrents.reduce(
+      (totals, torrent) => {
+        const status = torrent.engineStatus
+
+        if (!status) {
+          return totals
+        }
+
+        totals.downloadRate += status.downloadRate
+        totals.uploadRate += status.uploadRate
+        totals.availableCount += 1
+
+        return totals
+      },
+      {
+        downloadRate: 0,
+        uploadRate: 0,
+        availableCount: 0,
+      },
+    )
+  }, [torrents])
 
   // Apply filters and search.
   const filteredTorrents = useMemo(() => {
@@ -243,8 +322,10 @@ function App() {
 
         <div className="sidebar-bottom">
           <div className="engine-status">
-            <span className="status-dot online" />
-            <span>Engine Online</span>
+            <span
+              className={`status-dot ${connectionClass}`}
+            />
+            <span>{connectionLabel}</span>
           </div>
 
           <span className="version">v0.1.0</span>
@@ -301,6 +382,18 @@ function App() {
           </div>
         )}
 
+        {statisticsStale && lastUpdatedAt !== null && (
+          <div className="stale-statistics-banner" role="status">
+            <span>
+              Live statistics are temporarily unavailable.
+              Displaying last received data.
+            </span>
+            <span className="statistics-age">
+              Updated {Math.floor((statisticsAge ?? 0) / 1000)}s ago
+            </span>
+          </div>
+        )}
+
         {/* TORRENT TABLE */}
         <section className="torrent-section">
           <div className="table-scroll">
@@ -313,6 +406,8 @@ function App() {
                   <th>DOWNLOAD</th>
                   <th>UPLOAD</th>
                   <th>SIZE</th>
+                  <th>PEERS</th>
+                  <th>SEEDS</th>
                   <th className="actions-column">ACTIONS</th>
                 </tr>
               </thead>
@@ -320,29 +415,33 @@ function App() {
               <tbody>
                 {loading ? (
                   <tr>
-                    <td colSpan={7} className="table-message">
+                    <td colSpan={9} className="table-message">
                       Loading torrents...
                     </td>
                   </tr>
                 ) : filteredTorrents.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="table-message">
+                    <td colSpan={9} className="table-message">
                       <div className="empty-state">
                         <div className="empty-icon">⇩</div>
 
                         <h3>
-                          {search
-                            ? 'No matching torrents'
-                            : 'Your library is empty'}
+                          {statisticsStale && lastUpdatedAt === null
+                            ? 'Waiting for torrent data'
+                            : search || filter !== 'all'
+                              ? 'No matching torrents'
+                              : 'Your library is empty'}
                         </h3>
 
                         <p>
-                          {search
-                            ? 'Try a different search term.'
-                            : 'Add a torrent to get started with BitT.'}
+                          {statisticsStale && lastUpdatedAt === null
+                            ? 'Waiting for live data from the BitT backend.'
+                            : search || filter !== 'all'
+                              ? 'Try a different search term or filter.'
+                              : 'Add a torrent to get started with BitT.'}
                         </p>
 
-                        {!search && (
+                        {!search && !statisticsStale && filter === 'all' && (
                           <button
                             className="primary-button"
                             onClick={() => setShowAdd(true)}
@@ -373,16 +472,12 @@ function App() {
 
                       <td>
                         <span
-                          className={`status-pill ${torrent.desired_state === 'active'
-                              ? 'status-active'
-                              : 'status-paused'
+                          className={`status-pill ${getTorrentDisplayStatus(torrent).className
                             }`}
                         >
                           <span className="status-dot" />
 
-                          {torrent.desired_state === 'active'
-                            ? 'Active'
-                            : 'Paused'}
+                          {getTorrentDisplayStatus(torrent).label}
                         </span>
                       </td>
 
@@ -437,6 +532,16 @@ function App() {
                           : '—'}
                       </td>
 
+                      {/* CONNECTED PEERS */}
+                      <td className="metric-value peer-count">
+                        {torrent.engineStatus?.connectedPeers ?? '—'}
+                      </td>
+
+                      {/* CONNECTED SEEDS */}
+                      <td className="metric-value seed-count">
+                        {torrent.engineStatus?.connectedSeeds ?? '—'}
+                      </td>
+
                       <td>
                         <div className="row-actions">
                           <button
@@ -481,14 +586,39 @@ function App() {
         {/* BOTTOM STATUS BAR */}
         <footer className="bottom-bar">
           <div className="bottom-item">
-            <span className="status-dot online" />
-            <span>Engine connected</span>
+            <span
+              className={`status-dot ${connectionClass}`}
+            />
+            <span>{connectionLabel}</span>
           </div>
 
           <div className="bottom-item">
-            <span className="muted">Transfers</span>
-            <strong>Awaiting live statistics</strong>
+            <span className="muted">Download</span>
+
+            <strong className="aggregate-download">
+              ↓ {aggregateStats.availableCount > 0
+                ? formatSpeed(aggregateStats.downloadRate)
+                : '—'}
+            </strong>
           </div>
+
+          <div className="bottom-item">
+            <span className="muted">Upload</span>
+
+            <strong className="aggregate-upload">
+              ↑ {aggregateStats.availableCount > 0
+                ? formatSpeed(aggregateStats.uploadRate)
+                : '—'}
+            </strong>
+          </div>
+
+          {aggregateStats.availableCount < torrents.length && (
+            <div className="bottom-item">
+              <span className="muted">
+                Partial statistics
+              </span>
+            </div>
+          )}
 
           <div className="bottom-item">
             <span className="muted">Total torrents</span>
@@ -575,7 +705,7 @@ function App() {
       )}
 
       {/* TORRENT DETAILS */}
-      {showDetails && selectedTorrent && (
+      {showDetails && liveSelectedTorrent && (
         <div
           className="modal-overlay"
           onMouseDown={e => {
@@ -600,49 +730,133 @@ function App() {
             </div>
 
             <div className="details-name">
-              {selectedTorrent.name}
+              {liveSelectedTorrent.name}
             </div>
 
             <div className="detail-row">
               <span>Application ID</span>
-              <code>{selectedTorrent.id}</code>
+              <code>{liveSelectedTorrent.id}</code>
             </div>
 
             <div className="detail-row">
               <span>Engine ID</span>
               <code>
-                {selectedTorrent.engine_id ?? 'Not assigned'}
+                {liveSelectedTorrent.engine_id ?? 'Not assigned'}
               </code>
             </div>
 
             <div className="detail-row">
               <span>Desired state</span>
-              <span>{selectedTorrent.desired_state}</span>
+              <span>{liveSelectedTorrent.desired_state}</span>
             </div>
 
             <div className="detail-row">
               <span>Save location</span>
-              <span>{selectedTorrent.save_path}</span>
+              <span>{liveSelectedTorrent.save_path}</span>
             </div>
 
             <div className="detail-row">
               <span>Info hash v1</span>
               <code>
-                {selectedTorrent.info_hash_v1 ?? 'Unavailable'}
+                {liveSelectedTorrent.info_hash_v1 ?? 'Unavailable'}
               </code>
             </div>
 
             <div className="detail-row">
               <span>Info hash v2</span>
               <code>
-                {selectedTorrent.info_hash_v2 ?? 'Unavailable'}
+                {liveSelectedTorrent.info_hash_v2 ?? 'Unavailable'}
               </code>
             </div>
 
             <div className="detail-row">
               <span>Created</span>
               <span>
-                {new Date(selectedTorrent.created_at).toLocaleString()}
+                {new Date(liveSelectedTorrent.created_at).toLocaleString()}
+              </span>
+            </div>
+
+            <div className="details-section-heading">
+              {statisticsStale ? 'Last Known Statistics' : 'Live Statistics'}
+            </div>
+
+            <div className="detail-row">
+              <span>Engine status</span>
+              <span
+                className={`status-pill ${getTorrentDisplayStatus(liveSelectedTorrent).className
+                  }`}
+              >
+                <span className="status-dot" />
+                {getTorrentDisplayStatus(liveSelectedTorrent).label}
+              </span>
+            </div>
+
+            <div className="detail-row">
+              <span>Progress</span>
+              <span>
+                {liveSelectedTorrent.engineStatus
+                  ? formatProgress(
+                    liveSelectedTorrent.engineStatus.progress,
+                  )
+                  : '—'}
+              </span>
+            </div>
+
+            <div className="detail-row">
+              <span>Downloaded</span>
+              <span>
+                {liveSelectedTorrent.engineStatus
+                  ? formatBytes(
+                    liveSelectedTorrent.engineStatus.totalWantedDone,
+                  )
+                  : '—'}
+              </span>
+            </div>
+
+            <div className="detail-row">
+              <span>Total size</span>
+              <span>
+                {liveSelectedTorrent.engineStatus
+                  ? formatBytes(
+                    liveSelectedTorrent.engineStatus.total,
+                  )
+                  : '—'}
+              </span>
+            </div>
+
+            <div className="detail-row">
+              <span>Download speed</span>
+              <span className="download-speed">
+                {liveSelectedTorrent.engineStatus
+                  ? formatSpeed(
+                    liveSelectedTorrent.engineStatus.downloadRate,
+                  )
+                  : '—'}
+              </span>
+            </div>
+
+            <div className="detail-row">
+              <span>Upload speed</span>
+              <span className="upload-speed">
+                {liveSelectedTorrent.engineStatus
+                  ? formatSpeed(
+                    liveSelectedTorrent.engineStatus.uploadRate,
+                  )
+                  : '—'}
+              </span>
+            </div>
+
+            <div className="detail-row">
+              <span>Connected peers</span>
+              <span>
+                {liveSelectedTorrent.engineStatus?.connectedPeers ?? '—'}
+              </span>
+            </div>
+
+            <div className="detail-row">
+              <span>Connected seeds</span>
+              <span>
+                {liveSelectedTorrent.engineStatus?.connectedSeeds ?? '—'}
               </span>
             </div>
 
