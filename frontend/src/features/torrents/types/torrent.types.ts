@@ -1,6 +1,22 @@
 
 export type TorrentDesiredState = 'paused' | 'active'
 
+export interface EngineTorrentStatus {
+  torrentId: number
+  name: string
+  state: string
+  paused: boolean
+  progress: number
+  downloaded: number
+  total: number
+  downloadRate: number
+  uploadRate: number
+  connectedPeers: number
+  connectedSeeds: number
+  totalWanted: number
+  totalWantedDone: number
+}
+
 export interface Torrent {
   id: string
   engine_id: number | null
@@ -14,9 +30,11 @@ export interface Torrent {
   updated_at: string
 }
 
-export interface TorrentDetails extends Torrent {
-  engineStatus: unknown
+export interface TorrentWithStatistics extends Torrent {
+  engineStatus: EngineTorrentStatus | null
 }
+
+export interface TorrentDetails extends TorrentWithStatistics {}
 
 export interface AddTorrentRequest {
   torrentPath: string

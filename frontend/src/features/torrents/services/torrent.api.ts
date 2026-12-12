@@ -5,12 +5,13 @@ import type {
   AddTorrentRequest,
   ApiResponse,
   DeleteTorrentResponse,
-  Torrent,
+  TorrentWithStatistics,
   TorrentDetails,
+  Torrent,
 } from '../types/torrent.types'
 
-export async function getTorrents(): Promise<Torrent[]> {
-  const response = await apiClient.get<ApiResponse<Torrent[]>>(
+export async function getTorrents(): Promise<TorrentWithStatistics[]> {
+  const response = await apiClient.get<ApiResponse<TorrentWithStatistics[]>>(
     '/torrents',
   )
 
