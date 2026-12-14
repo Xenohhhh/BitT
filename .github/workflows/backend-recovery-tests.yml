@@ -1,0 +1,35 @@
+name: Backend Recovery Tests
+
+on:
+  push:
+    paths:
+      - 'backend/**'
+      - '.github/workflows/backend-recovery-tests.yml'
+  pull_request:
+    paths:
+      - 'backend/**'
+      - '.github/workflows/backend-recovery-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    name: SQLite Persistence and Recovery (Windows)
+    runs-on: windows-2022
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        run: npm ci
+      - name: Compile backend
+        run: npm run build
+      - name: Run isolated persistence and recovery tests
+        run: node --test tests/recovery.integration.test.cjs
