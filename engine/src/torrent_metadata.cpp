@@ -1,3 +1,4 @@
+#include <cstddef>
 
 #include "torrent_metadata.hpp"
 #include <sstream>
@@ -11,20 +12,19 @@ using json = nlohmann::json;
 
 json inspectTorrent(const std::string &torrentPath)
 {
-    lt::error_code ec;
+    lt::add_torrent_params params;
 
-    // Load and parse the .torrent file.
-    lt::add_torrent_params params =
-        lt::load_torrent_file(
+    try
+    {
+        params = lt::load_torrent_file(
             torrentPath,
-            ec,
             lt::load_torrent_limits{});
-
-    if (ec)
+    }
+    catch (const std::exception &e)
     {
         return {
             {"success", false},
-            {"error", ec.message()}};
+            {"error", e.what()}};
     }
 
     if (!params.ti)
@@ -65,7 +65,7 @@ json inspectTorrent(const std::string &torrentPath)
     metadata["infoHashes"] = infoHashes;
 
     // Extract file information.
-    const lt::file_storage &fs = ti.layout();
+    const lt::file_storage &fs = ti.files();
 
     metadata["fileCount"] = fs.num_files();
     metadata["files"] = json::array();

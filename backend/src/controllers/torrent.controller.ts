@@ -1,6 +1,8 @@
 
 import type { Request, Response, NextFunction } from "express";
 import { addTorrent, getAllTorrents, getTorrent, resumeTorrent, pauseTorrent, removeTorrent } from "../services/torrent.service.js";
+import {getAllTorrentStatistics} from "../services/statistics.service.js";
+import { subscribeToTorrentStatistics } from "../services/statistics-stream.service.js";
 
 export async function createTorrent(
     req: Request,
@@ -20,19 +22,25 @@ export async function createTorrent(
     }
 }
 
-export async function listTorrents(req: Request, res: Response, next: NextFunction): Promise<void> {
+
+export async function listTorrents(
+    req: Request,
+    res: Response,
+    next: NextFunction
+): Promise<void> {
     try {
-        const torrent = await getAllTorrents();
+        const torrents = await getAllTorrentStatistics();
 
         res.status(200).json({
             success: true,
-            count: torrent.length,
-            data: torrent
+            count: torrents.length,
+            data: torrents
         });
     } catch (error) {
         next(error);
     }
 }
+
 
 export async function getTorrentById(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
@@ -127,4 +135,22 @@ export async function deleteTorrentById(
   } catch (error) {
     next(error);
   }
+}
+
+export function streamTorrentStatistics(
+    req: Request,
+    res: Response
+): void {
+    res.status(200);
+
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+
+    res.flushHeaders();
+
+    res.write("retry: 3000\n\n");
+
+    subscribeToTorrentStatistics(res);
 }

@@ -15,7 +15,7 @@ namespace
     // Generate separate lookup keys for v1 and v2 hashes.
     // Prefixes prevent hashes of different types from colliding.
     std::vector<std::string> getInfoHashKeys(
-        const lt::torrent_info& torrentInfo)
+        const lt::torrent_info &torrentInfo)
     {
         const auto hashes = torrentInfo.info_hashes();
 
@@ -53,22 +53,21 @@ TorrentManager::TorrentManager()
 }
 
 AddTorrentResult TorrentManager::addTorrent(
-    const std::string& torrentPath,
-    const std::string& savePath)
+    const std::string &torrentPath,
+    const std::string &savePath)
 {
-    lt::error_code ec;
+    lt::add_torrent_params params;
 
-    // 1. Load torrent file.
-    lt::add_torrent_params params =
-        lt::load_torrent_file(
+    try
+    {
+        params = lt::load_torrent_file(
             torrentPath,
-            ec,
             lt::load_torrent_limits{});
-
-    if (ec)
+    }
+    catch (const std::exception &e)
     {
         throw std::runtime_error(
-            "Failed to load torrent: " + ec.message());
+            "Failed to load torrent: " + std::string(e.what()));
     }
 
     // 2. Validate metadata.
@@ -83,7 +82,7 @@ AddTorrentResult TorrentManager::addTorrent(
         getInfoHashKeys(*params.ti);
 
     // 4. Check whether this torrent is already managed.
-    for (const auto& key : hashKeys)
+    for (const auto &key : hashKeys)
     {
         auto existing = infoHashToTorrentId_.find(key);
 
@@ -102,8 +101,7 @@ AddTorrentResult TorrentManager::addTorrent(
             // Return the existing handle without adding another torrent.
             return {
                 torrent->second,
-                false
-            };
+                false};
         }
 
         // Remove stale lookup entries if their handle no longer exists.
@@ -120,6 +118,7 @@ AddTorrentResult TorrentManager::addTorrent(
     params.flags |= lt::torrent_flags::paused;
 
     // 8. Add torrent to the existing session.
+    lt::error_code ec;
     lt::torrent_handle handle =
         session_.add_torrent(std::move(params), ec);
 
@@ -137,7 +136,7 @@ AddTorrentResult TorrentManager::addTorrent(
     torrents_.emplace(torrentId, handle);
 
     // 10. Register its info hashes.
-    for (const auto& key : hashKeys)
+    for (const auto &key : hashKeys)
     {
         infoHashToTorrentId_[key] = torrentId;
     }
@@ -146,8 +145,7 @@ AddTorrentResult TorrentManager::addTorrent(
 
     return {
         handle,
-        true
-    };
+        true};
 }
 
 // Find a torrent using its unsigned 32-bit ID.
@@ -175,7 +173,7 @@ nlohmann::json TorrentManager::getTorrentStatus(
     // 1. Find the torrent.
     lt::torrent_handle handle = findTorrent(torrentId);
 
-    // 2. Retrieve its current status.
+    // 2. Retrieve current libtorrent statistics.
     lt::torrent_status status = handle.status();
 
     // 3. Convert libtorrent state into a readable string.
@@ -216,17 +214,29 @@ nlohmann::json TorrentManager::getTorrentStatus(
     const bool paused =
         (status.flags & lt::torrent_flags::paused) != lt::torrent_flags_t{};
 
-    // 5. Return structured status with the same unsigned ID.
+    // 5. Return live torrent statistics.
     return {
         {"torrentId", torrentId},
         {"name", status.name},
         {"state", state},
         {"paused", paused},
+
+        // Progress
         {"progress", status.progress},
         {"downloaded", status.total_done},
         {"total", status.total},
-        {"connectedPeers", status.num_peers}
-    };
+
+        // Transfer statistics (bytes per second)
+        {"downloadRate", status.download_rate},
+        {"uploadRate", status.upload_rate},
+
+        // Peer statistics
+        {"connectedPeers", status.num_peers},
+        {"connectedSeeds", status.num_seeds},
+
+        // Wanted data
+        {"totalWanted", status.total_wanted},
+        {"totalWantedDone", status.total_wanted_done}};
 }
 
 // Pause an existing torrent.
@@ -260,7 +270,7 @@ void TorrentManager::removeTorrent(std::uint32_t torrentId)
 
     if (hashKeys != torrentHashKeys_.end())
     {
-        for (const auto& key : hashKeys->second)
+        for (const auto &key : hashKeys->second)
         {
             auto hashEntry = infoHashToTorrentId_.find(key);
 
