@@ -268,3 +268,9 @@ coverage/
 .idea/
 .DS_Store
 Thumbs.db
+
+
+# Playwright generated artifacts
+test-results/
+playwright-report/
+playwright/.cache/
