@@ -1,0 +1,26 @@
+{
+  "name": "bitt-desktop",
+  "version": "1.0.0",
+  "description": "BitT desktop BitTorrent client",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "electron .",
+    "dev": "npm run build && npm start",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "bittorrent",
+    "electron",
+    "desktop"
+  ],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "electron": "^45.8.1",
+    "typescript": "^7.0.2"
+  }
+}

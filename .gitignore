@@ -274,3 +274,8 @@ Thumbs.db
 test-results/
 playwright-report/
 playwright/.cache/
+
+# Electron generated files
+desktop/node_modules/
+desktop/dist/
+desktop/release/
