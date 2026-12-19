@@ -1,11 +1,21 @@
-import { app, BrowserWindow, session, ipcMain, dialog } from "electron";
+
+import {
+  app,
+  BrowserWindow,
+  session,
+  ipcMain,
+  dialog,
+} from "electron";
 import { configureSessionSecurity } from "./config/security";
+import { startBackend, stopBackend } from "./services/backend-manager";
 import path from "node:path";
 
 const DEV_SERVER_URL = "http://localhost:5173";
 const DEV_SERVER_ORIGIN = new URL(DEV_SERVER_URL).origin;
 
 let mainWindow: BrowserWindow | null = null;
+let isQuitting = false;
+let shutdownStarted = false;
 
 function isTrustedURL(url: string): boolean {
   try {
@@ -19,20 +29,17 @@ function registerIPCHandlers(): void {
   ipcMain.handle(
     "dialog:open-torrent-file",
     async (event): Promise<string | null> => {
-      // Verify that the request originates from our trusted frontend.
       const senderURL = event.senderFrame?.url;
 
       if (!senderURL || !isTrustedURL(senderURL)) {
-        throw new Error("Unauthorized IPC request");
+        throw new Error("Untrusted IPC sender");
       }
 
-      // Open the native torrent file picker.
       const result = await dialog.showOpenDialog({
-        title: "Select a torrent file",
         properties: ["openFile"],
         filters: [
           {
-            name: "BitTorrent files",
+            name: "Torrent Files",
             extensions: ["torrent"],
           },
         ],
@@ -42,22 +49,16 @@ function registerIPCHandlers(): void {
         return null;
       }
 
-      return result.filePaths[0];
+      return result.filePaths[0] ?? null;
     },
   );
 }
 
 function focusMainWindow(): void {
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    return;
-  }
+  if (!mainWindow) return;
 
   if (mainWindow.isMinimized()) {
     mainWindow.restore();
-  }
-
-  if (!mainWindow.isVisible()) {
-    mainWindow.show();
   }
 
   mainWindow.focus();
@@ -72,7 +73,6 @@ function createWindow(): void {
     minHeight: 600,
     show: false,
     autoHideMenuBar: true,
-
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -92,37 +92,28 @@ function createWindow(): void {
     }
   });
 
-  window.webContents.setWindowOpenHandler(() => {
-    return { action: "deny" };
-  });
+  window.webContents.setWindowOpenHandler(() => ({
+    action: "deny",
+  }));
 
   window.webContents.on("will-navigate", (event, url) => {
     if (!isTrustedURL(url)) {
       event.preventDefault();
-
-      console.warn("Blocked navigation:", url);
     }
   });
 
   window.webContents.on("will-redirect", (event, url) => {
     if (!isTrustedURL(url)) {
       event.preventDefault();
-
-      console.warn("Blocked redirect:", url);
     }
   });
 
   window.webContents.on("will-attach-webview", (event) => {
     event.preventDefault();
-
-    console.warn("Blocked unauthorized webview");
   });
 
   window.webContents.on("render-process-gone", (_event, details) => {
-    console.error("Renderer process terminated:", {
-      reason: details.reason,
-      exitCode: details.exitCode,
-    });
+    console.error("Renderer process gone:", details);
 
     if (details.reason !== "clean-exit" && !window.isDestroyed()) {
       window.close();
@@ -130,11 +121,11 @@ function createWindow(): void {
   });
 
   window.on("unresponsive", () => {
-    console.warn("BitT renderer is unresponsive");
+    console.error("BitT window became unresponsive");
   });
 
   window.on("responsive", () => {
-    console.info("BitT renderer is responsive again");
+    console.info("BitT window responsive again");
   });
 
   window.on("closed", () => {
@@ -149,6 +140,22 @@ function createWindow(): void {
   });
 }
 
+async function shutdownApplication(): Promise<void> {
+  if (shutdownStarted) return;
+
+  shutdownStarted = true;
+  console.info("[Electron] Shutting down BitT");
+
+  try {
+    await stopBackend();
+    console.info("[Electron] Backend shutdown completed");
+  } catch (error) {
+    console.error("[Electron] Backend shutdown failed:", error);
+  } finally {
+    app.exit(0);
+  }
+}
+
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!hasSingleInstanceLock) {
@@ -158,16 +165,37 @@ if (!hasSingleInstanceLock) {
     focusMainWindow();
   });
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
     configureSessionSecurity(session.defaultSession);
     registerIPCHandlers();
-    createWindow();
 
-    app.on("activate", () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createWindow();
+    try {
+      await startBackend();
+
+      if (isQuitting) {
+        await shutdownApplication();
+        return;
       }
-    });
+
+      createWindow();
+
+      app.on("activate", () => {
+        if (BrowserWindow.getAllWindows().length === 0) {
+          createWindow();
+        }
+      });
+    } catch (error) {
+      console.error("[Electron] Failed to start BitT:", error);
+      app.quit();
+    }
+  });
+
+  app.on("before-quit", (event) => {
+    if (shutdownStarted) return;
+
+    event.preventDefault();
+    isQuitting = true;
+    void shutdownApplication();
   });
 
   app.on("window-all-closed", () => {
