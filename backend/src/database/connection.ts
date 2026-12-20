@@ -3,7 +3,9 @@ import Database from "better-sqlite3";
 import path from "node:path";
 import fs from "node:fs";
 
-const databaseDirectory = path.resolve(process.cwd(), "data");
+const databaseDirectory = process.env.BITT_DATA_DIR
+  ? path.resolve(process.env.BITT_DATA_DIR)
+  : path.resolve(process.cwd(), "data");
 
 if (!fs.existsSync(databaseDirectory)) {
   fs.mkdirSync(databaseDirectory, { recursive: true });

@@ -18,6 +18,7 @@ const DEVELOPMENT_CSP = [
 ].join('; ')
 
 export default defineConfig({
+  base: './',
   devtools: {
     apply: 'serve',
   },

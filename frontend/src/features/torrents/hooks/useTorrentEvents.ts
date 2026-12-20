@@ -1,3 +1,4 @@
+
 import { useEffect, useState } from 'react'
 
 import type {
@@ -16,6 +17,10 @@ interface UseTorrentEventsOptions {
 }
 
 const RECONNECT_DELAY = 3000
+
+const EVENTS_URL = import.meta.env.DEV
+  ? '/api/torrents/events'
+  : 'http://127.0.0.1:3000/api/torrents/events'
 
 export function useTorrentEvents({
   onUpdate,
@@ -40,9 +45,7 @@ export function useTorrentEvents({
 
       eventSource?.close()
 
-      const source = new EventSource(
-        '/api/torrents/events',
-      )
+      const source = new EventSource(EVENTS_URL)
 
       eventSource = source
 
@@ -83,13 +86,11 @@ export function useTorrentEvents({
       source.onerror = () => {
         if (disposed || eventSource !== source) return
 
-        // Stop native reconnection.
         source.close()
         eventSource = null
 
         setConnectionState('reconnecting')
 
-        // Prevent duplicate reconnect timers.
         if (reconnectTimer === null) {
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null

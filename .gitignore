@@ -275,7 +275,11 @@ test-results/
 playwright-report/
 playwright/.cache/
 
-# Electron generated files
-desktop/node_modules/
-desktop/dist/
+# Electron production artifacts
 desktop/release/
+desktop/runtime/
+
+# Staged production resources
+desktop/packaging/backend/
+desktop/packaging/frontend/
+desktop/packaging/engine/

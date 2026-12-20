@@ -1,4 +1,5 @@
 
+import { app } from "electron";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
@@ -17,8 +18,58 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function getProjectRoot(): string {
-  return path.resolve(__dirname, "../../..");
+function getBackendPaths() {
+  if (app.isPackaged) {
+    const resourcesPath = process.resourcesPath;
+
+    return {
+      nodeExecutable: path.join(
+        resourcesPath,
+        "runtime",
+        "node.exe",
+      ),
+      backendDirectory: path.join(
+        resourcesPath,
+        "backend",
+      ),
+      backendEntry: path.join(
+        resourcesPath,
+        "backend",
+        "dist",
+        "server.js",
+      ),
+      engineExecutable: path.join(
+        resourcesPath,
+        "engine",
+        "tcp_server.exe",
+      ),
+      dataDirectory: path.join(
+        app.getPath("userData"),
+        "data",
+      ),
+    };
+  }
+
+  const projectRoot = path.resolve(__dirname, "../../..");
+  const backendDirectory = path.join(projectRoot, "backend");
+
+  return {
+    nodeExecutable: "node",
+    backendDirectory,
+    backendEntry: path.join(
+      backendDirectory,
+      "dist",
+      "server.js",
+    ),
+    engineExecutable: path.join(
+      projectRoot,
+      "engine",
+      "build-vcpkg2",
+      "Release",
+      "tcp_server.exe",
+    ),
+    dataDirectory: path.join(backendDirectory, "data"),
+  };
 }
 
 function waitForBackendExit(child: ChildProcess): Promise<void> {
@@ -83,23 +134,18 @@ export async function startBackend(): Promise<void> {
 
   stopping = false;
 
-  const projectRoot = getProjectRoot();
-  const backendEntry = path.join(
-    projectRoot,
-    "backend",
-    "dist",
-    "server.js",
-  );
-
+  const paths = getBackendPaths();
   const backendToken = randomBytes(32).toString("hex");
 
   console.info("[Backend] Starting backend process");
 
-  const child = spawn("node", [backendEntry], {
-    cwd: path.join(projectRoot, "backend"),
+  const child = spawn(paths.nodeExecutable, [paths.backendEntry], {
+    cwd: paths.backendDirectory,
     env: {
       ...process.env,
       BITT_IPC_TOKEN: backendToken,
+      BITT_DATA_DIR: paths.dataDirectory,
+      ENGINE_EXECUTABLE_PATH: paths.engineExecutable,
       PORT: String(BACKEND_PORT),
     },
     stdio: ["pipe", "pipe", "pipe"],

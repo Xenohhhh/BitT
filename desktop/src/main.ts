@@ -1,16 +1,21 @@
-
-import {
-  app,
-  BrowserWindow,
-  session,
-  ipcMain,
-  dialog,
-} from "electron";
+import { app, BrowserWindow, session, ipcMain, dialog } from "electron";
 import { configureSessionSecurity } from "./config/security";
 import { startBackend, stopBackend } from "./services/backend-manager";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const DEV_SERVER_URL = "http://localhost:5173";
+
+const isDevelopment = !app.isPackaged;
+
+const FRONTEND_INDEX_PATH = isDevelopment
+  ? path.resolve(__dirname, "../../frontend/dist/index.html")
+  : path.join(
+      process.resourcesPath,
+      "frontend",
+      "index.html",
+    );
+
 const DEV_SERVER_ORIGIN = new URL(DEV_SERVER_URL).origin;
 
 let mainWindow: BrowserWindow | null = null;
@@ -19,7 +24,17 @@ let shutdownStarted = false;
 
 function isTrustedURL(url: string): boolean {
   try {
-    return new URL(url).origin === DEV_SERVER_ORIGIN;
+    const parsedURL = new URL(url);
+
+    if (isDevelopment) {
+      return parsedURL.origin === DEV_SERVER_ORIGIN;
+    }
+
+    return (
+      parsedURL.protocol === "file:" &&
+      path.resolve(fileURLToPath(parsedURL)) ===
+        path.resolve(FRONTEND_INDEX_PATH)
+    );
   } catch {
     return false;
   }
@@ -134,10 +149,17 @@ function createWindow(): void {
     }
   });
 
-  window.loadURL(DEV_SERVER_URL).catch((error) => {
-    console.error("Failed to load BitT frontend:", error);
-    app.quit();
-  });
+  if (isDevelopment) {
+    window.loadURL(DEV_SERVER_URL).catch((error) => {
+      console.error("Failed to load BitT frontend:", error);
+      app.quit();
+    });
+  } else {
+    window.loadFile(FRONTEND_INDEX_PATH).catch((error) => {
+      console.error("Failed to load production frontend:", error);
+      app.quit();
+    });
+  }
 }
 
 async function shutdownApplication(): Promise<void> {
@@ -166,7 +188,7 @@ if (!hasSingleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
-    configureSessionSecurity(session.defaultSession);
+    configureSessionSecurity(session.defaultSession, isDevelopment);
     registerIPCHandlers();
 
     try {
