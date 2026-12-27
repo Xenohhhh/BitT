@@ -1,10 +1,11 @@
 #pragma once
-
+#include <filesystem>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
 #include <chrono>
+#include <unordered_set>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -30,7 +31,9 @@ public:
 
     AddTorrentResult addTorrent(
         const std::string &torrentPath,
-        const std::string &savePath);
+        const std::string &savePath,
+        bool desiredPaused = false,
+        bool recoveryTorrent = false);
 
     nlohmann::json getTorrentStatus(std::uint32_t torrentId);
 
@@ -38,14 +41,37 @@ public:
     void resumeTorrent(std::uint32_t torrentId);
     void removeTorrent(std::uint32_t torrentId);
 
+    // Backend acknowledgement that every SQLite torrent was restored.
+    void markRecoveryComplete();
+
+    // Only an explicit shutdown command makes marker clearing safe.
+    void markShutdownRequested();
+    void shutdown();
+
 private:
     lt::torrent_handle findTorrent(std::uint32_t torrentId) const;
     void persistResumeData(const lt::torrent_handle &handle);
+    void persistResumeData(
+        const lt::torrent_handle &handle,
+        std::chrono::steady_clock::time_point deadline);
     void maintenanceLoop();
     void requestPeriodicResumeData();
     void processResumeDataAlerts();
+    void advanceRecoveryChecks();
+    void startRecoveryCheck(const lt::torrent_handle &handle);
     void writeResumeData(const lt::add_torrent_params &params);
+    // Persistent engine lifecycle tracking.
+    void initializeShutdownMarker();
+    void clearShutdownMarker();
     lt::session session_;
+    // Track whether the previous engine session ended unexpectedly.
+    std::filesystem::path shutdownMarkerPath_;
+    bool previousShutdownUnclean_ = false;
+    // Torrents awaiting recovery piece verification.
+    std::unordered_set<std::uint32_t> pendingRecoveryChecks_;
+    // Alerts are drained after any initial check ends and before a recovery
+    // check is queued, so subsequent checked alerts belong to that request.
+    std::unordered_set<std::uint32_t> recoveryCheckRequested_;
 
     // Engine ID -> torrent handle.
     std::unordered_map<std::uint32_t, lt::torrent_handle> torrents_;
@@ -56,7 +82,10 @@ private:
 
     // Engine ID -> all info-hash keys belonging to that torrent.
     std::unordered_map<std::uint32_t, std::vector<std::string>> torrentHashKeys_;
-    // Synchronise access to torrent state and session alerts.
+    // Ownership: every TorrentManager public operation and every maintenance
+    // pass holds managerMutex_. Private helpers below require that lock.
+    // This also makes the maintenance thread the sole alert consumer except
+    // while a public operation synchronously waits for its own resume alert.
     std::mutex managerMutex_;
 
     // Background maintenance worker lifecycle.
@@ -77,4 +106,12 @@ private:
     // Periodic resume-data checkpoint interval.
     static constexpr std::chrono::seconds
         resumeCheckpointInterval_{30};
+
+    // Track whether backend recovery restoration was acknowledged.
+    bool recoveryComplete_ = false;
+    // Track whether shutdown is explicitly requested by the backend.
+    bool shutdownRequested_ = false;
+    // Preserve desired paused state while recovery verification is pending.
+    std::unordered_map<std::uint32_t, bool> recoveryDesiredPaused_;
+    bool shutdownFinalized_ = false;
 };

@@ -144,13 +144,25 @@ if(BUILD_TESTING)
     )
 
     add_test(
-        NAME torrent_manager_lifecycle
-        COMMAND $<TARGET_FILE:torrent_manager_test>
+        NAME torrent_manager_clean_shutdown
+        COMMAND $<TARGET_FILE:torrent_manager_test> clean
+    )
+
+    add_test(
+        NAME torrent_manager_recovery_verification
+        COMMAND $<TARGET_FILE:torrent_manager_test> recovery
+    )
+
+    add_test(
+        NAME torrent_manager_incomplete_recovery_marker
+        COMMAND $<TARGET_FILE:torrent_manager_test> incomplete
     )
 
     set_tests_properties(
         libtorrent_smoke
-        torrent_manager_lifecycle
+        torrent_manager_clean_shutdown
+        torrent_manager_recovery_verification
+        torrent_manager_incomplete_recovery_marker
         PROPERTIES TIMEOUT 30
     )
 endif()

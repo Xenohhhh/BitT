@@ -8,7 +8,7 @@
 #endif
 
 #include "torrent_manager.hpp"
-
+#include <libtorrent/settings_pack.hpp>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -104,15 +104,88 @@ namespace
     }
 }
 
+void TorrentManager::initializeShutdownMarker()
+{
+    shutdownMarkerPath_ =
+        getResumeDataDirectory() / "engine-running.marker";
+
+    std::filesystem::create_directories(
+        shutdownMarkerPath_.parent_path());
+
+    previousShutdownUnclean_ =
+        std::filesystem::exists(shutdownMarkerPath_);
+
+    if (previousShutdownUnclean_)
+    {
+        std::cerr
+            << "[Recovery] Previous unclean shutdown detected\n";
+    }
+
+    std::ofstream marker(
+        shutdownMarkerPath_,
+        std::ios::out | std::ios::trunc);
+
+    if (!marker)
+    {
+        throw std::runtime_error(
+            "Failed to create engine shutdown marker");
+    }
+
+    marker << "running\n";
+    marker.flush();
+    marker.close();
+
+    if (!marker)
+    {
+        throw std::runtime_error(
+            "Failed to write engine shutdown marker");
+    }
+
+    std::cout
+        << "[Recovery] Engine shutdown marker initialized\n";
+}
+
+void TorrentManager::clearShutdownMarker()
+{
+    std::filesystem::remove(shutdownMarkerPath_);
+
+    std::cout
+        << "[Recovery] Engine shutdown marker cleared\n";
+}
+
 TorrentManager::TorrentManager()
     : session_()
 {
+    initializeShutdownMarker();
+
+    auto settings = session_.get_settings();
+
+    settings.set_int(
+        lt::settings_pack::alert_mask,
+        settings.get_int(lt::settings_pack::alert_mask) |
+            static_cast<int>(
+                static_cast<std::uint32_t>(lt::alert_category::status)));
+
+    session_.apply_settings(settings);
+
     maintenanceThread_ = std::thread(
         &TorrentManager::maintenanceLoop,
         this);
 }
 
-TorrentManager::~TorrentManager()
+void TorrentManager::markRecoveryComplete()
+{
+    std::lock_guard<std::mutex> lock(managerMutex_);
+    recoveryComplete_ = true;
+}
+
+void TorrentManager::markShutdownRequested()
+{
+    std::lock_guard<std::mutex> lock(managerMutex_);
+    shutdownRequested_ = true;
+}
+
+void TorrentManager::shutdown()
 {
     {
         std::lock_guard<std::mutex> lock(maintenanceMutex_);
@@ -126,22 +199,112 @@ TorrentManager::~TorrentManager()
         maintenanceThread_.join();
     }
 
+    std::lock_guard<std::mutex> managerLock(managerMutex_);
+
+    if (shutdownFinalized_)
+        return;
+    // Checked alerts drained during checkpointing must never restart a transfer.
+    shutdownFinalized_ = true;
+
+    bool shutdownSuccessful = true;
+
+    // Stop transfers before saving final checkpoints.
+    try
+    {
+        session_.pause();
+    }
+    catch (const std::exception &e)
+    {
+        shutdownSuccessful = false;
+
+        std::cerr
+            << "[Recovery] Failed to pause session: "
+            << e.what() << '\n';
+    }
+
+    // The backend allows 30s for this request, followed by a 5s forced-exit
+    // grace. Reserve 7s for session abort and process teardown; checkpointing
+    // therefore has an 18s hard deadline shared across all torrents.
+    const auto shutdownDeadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(18);
+
+    // Persist the latest state of every managed torrent.
     for (const auto &torrent : torrents_)
     {
         if (!torrent.second.is_valid())
         {
+            shutdownSuccessful = false;
             continue;
         }
 
         try
         {
-            persistResumeData(torrent.second);
+            persistResumeData(torrent.second, shutdownDeadline);
         }
-        catch (const std::exception &)
+        catch (const std::exception &e)
         {
-            // Shutdown remains best-effort if resume persistence fails.
+            shutdownSuccessful = false;
+
+            std::cerr
+                << "[Recovery] Final checkpoint failed for torrent "
+                << torrent.first << ": "
+                << e.what() << '\n';
         }
     }
+
+    if (!pendingResumeRequests_.empty() ||
+        !pendingRecoveryChecks_.empty() ||
+        !resumeSaveErrors_.empty())
+    {
+        std::cerr << "[Recovery] Shutdown has pending resume="
+                  << pendingResumeRequests_.size()
+                  << " verification=" << pendingRecoveryChecks_.size()
+                  << " checkpoint-errors=" << resumeSaveErrors_.size() << '\n';
+        shutdownSuccessful = false;
+    }
+
+    // Marker clearing requires explicit graceful shutdown and completed
+    // backend recovery. For clean startups, recovery is acknowledged with
+    // zero pending torrents, while unclean startups also require completed
+    // piece verification.
+    if (!shutdownRequested_ || !recoveryComplete_)
+    {
+        shutdownSuccessful = false;
+    }
+
+    if (previousShutdownUnclean_ && !pendingRecoveryChecks_.empty())
+    {
+        shutdownSuccessful = false;
+    }
+
+    {
+        lt::session_proxy proxy = session_.abort();
+        // Release the session's thread ownership before the proxy. Its
+        // destructor joins once it is the last owner, so marker removal below
+        // happens only after the libtorrent thread has actually stopped.
+        lt::session endingSession(std::move(session_));
+    }
+
+    if (shutdownSuccessful)
+    {
+        try
+        {
+            clearShutdownMarker();
+        }
+        catch (const std::exception &e)
+        {
+            std::cerr
+                << "[Recovery] Failed to clear shutdown marker: "
+                << e.what() << '\n';
+        }
+    }
+    else
+    {
+        std::cerr
+            << "[Recovery] Retaining shutdown marker\n";
+    }
+
+    shutdownFinalized_ = true;
 }
 
 void TorrentManager::maintenanceLoop()
@@ -156,7 +319,8 @@ void TorrentManager::maintenanceLoop()
         maintenanceCv_.wait_for(
             lock,
             std::chrono::milliseconds(250),
-            [this]() { return stopping_; });
+            [this]()
+            { return stopping_; });
 
         if (stopping_)
         {
@@ -169,8 +333,28 @@ void TorrentManager::maintenanceLoop()
         {
             std::lock_guard<std::mutex> managerLock(managerMutex_);
             processResumeDataAlerts();
+            advanceRecoveryChecks();
 
             const auto now = std::chrono::steady_clock::now();
+            for (auto request = pendingResumeRequests_.begin();
+                 request != pendingResumeRequests_.end();)
+            {
+                if (now - request->second >= std::chrono::seconds(10))
+                {
+                    // A late alert has no request token, so retain this
+                    // per-handle request until its alert arrives. Issuing a
+                    // retry now could mistake that late alert for new data.
+                    if (!resumeSaveErrors_.count(request->first))
+                        resumeSaveErrors_[request->first] =
+                            "Timed out waiting for torrent resume data";
+                    ++request;
+                }
+                else
+                {
+                    ++request;
+                }
+            }
+
             if (now >= nextCheckpoint)
             {
                 nextCheckpoint = now + resumeCheckpointInterval_;
@@ -189,7 +373,9 @@ void TorrentManager::maintenanceLoop()
 
 AddTorrentResult TorrentManager::addTorrent(
     const std::string &torrentPath,
-    const std::string &savePath)
+    const std::string &savePath,
+    bool desiredPaused,
+    bool recoveryTorrent)
 {
     std::lock_guard<std::mutex> lock(managerMutex_);
     lt::add_torrent_params params;
@@ -312,6 +498,11 @@ AddTorrentResult TorrentManager::addTorrent(
     params.flags = lt::torrent_flags::default_flags;
     params.flags &= ~lt::torrent_flags::auto_managed;
 
+    // Skip libtorrent's automatic resume-data check only for crash recovery.
+    // A forced full check is scheduled below with stop_when_ready protection.
+    if (previousShutdownUnclean_ && recoveryTorrent)
+        params.flags |= lt::torrent_flags::no_verify_files;
+
     // Add torrent in paused state.
     params.flags |= lt::torrent_flags::paused;
 
@@ -341,6 +532,23 @@ AddTorrentResult TorrentManager::addTorrent(
     }
 
     torrentHashKeys_[torrentId] = hashKeys;
+
+    // Verify existing pieces after an unexpected engine shutdown.
+    if (previousShutdownUnclean_ && recoveryTorrent)
+    {
+        pendingRecoveryChecks_.insert(torrentId);
+        recoveryDesiredPaused_[torrentId] = desiredPaused;
+
+        // Verification starts while paused. The checked alert will preserve
+        // paused state or resume active torrents after checking completes.
+        handle.pause();
+
+        std::cout
+            << "[Recovery] Requesting piece verification for torrent "
+            << torrentId << '\n';
+
+        advanceRecoveryChecks();
+    }
 
     return {
         handle,
@@ -447,8 +655,13 @@ void TorrentManager::pauseTorrent(std::uint32_t torrentId)
     std::lock_guard<std::mutex> lock(managerMutex_);
     lt::torrent_handle handle = findTorrent(torrentId);
 
-    handle.pause();
+    if (pendingRecoveryChecks_.count(torrentId))
+    {
+        recoveryDesiredPaused_[torrentId] = true;
+        return;
+    }
 
+    handle.pause();
     persistResumeData(handle);
 }
 
@@ -456,6 +669,17 @@ void TorrentManager::resumeTorrent(std::uint32_t torrentId)
 {
     std::lock_guard<std::mutex> lock(managerMutex_);
     lt::torrent_handle handle = findTorrent(torrentId);
+
+    if (shutdownFinalized_)
+        throw std::runtime_error("Cannot resume torrent during shutdown");
+
+    if (pendingRecoveryChecks_.count(torrentId))
+    {
+        recoveryDesiredPaused_[torrentId] = false;
+        // Do not resume before the check completes; the checked alert applies
+        // this latest user intent after verification succeeds.
+        return;
+    }
 
     handle.resume();
 }
@@ -539,13 +763,13 @@ void TorrentManager::writeResumeData(
     }
 }
 
-// All callers hold managerMutex_, or run after the worker has joined.
 void TorrentManager::requestPeriodicResumeData()
 {
-    for (const auto& entry : torrents_)
+
+    for (const auto &entry : torrents_)
     {
         const auto id = entry.first;
-        const auto& handle = entry.second;
+        const auto &handle = entry.second;
         if (!handle.is_valid() || pendingResumeRequests_.count(id))
             continue;
 
@@ -561,7 +785,7 @@ void TorrentManager::requestPeriodicResumeData()
             resumeSaveErrors_.erase(id);
             handle.save_resume_data(lt::torrent_handle::flush_disk_cache);
         }
-        catch (const std::exception& e)
+        catch (const std::exception &e)
         {
             pendingResumeRequests_.erase(id);
             std::cerr << "[ResumeData] Checkpoint request failed: " << e.what() << '\n';
@@ -571,19 +795,64 @@ void TorrentManager::requestPeriodicResumeData()
 
 void TorrentManager::processResumeDataAlerts()
 {
-    std::vector<lt::alert*> alerts;
+
+    std::vector<lt::alert *> alerts;
     session_.pop_alerts(&alerts);
 
-    for (auto* alert : alerts)
+    for (auto *alert : alerts)
     {
-        auto* saved = lt::alert_cast<lt::save_resume_data_alert>(alert);
-        auto* failed = lt::alert_cast<lt::save_resume_data_failed_alert>(alert);
+        // Detect completion of torrent piece verification.
+        if (auto *checked =
+                lt::alert_cast<lt::torrent_checked_alert>(alert))
+        {
+            for (const auto &entry : torrents_)
+            {
+                if (entry.second != checked->handle)
+                {
+                    continue;
+                }
+
+                const auto id = entry.first;
+
+                if (pendingRecoveryChecks_.count(id) > 0 &&
+                    recoveryCheckRequested_.erase(id) > 0)
+                {
+                    pendingRecoveryChecks_.erase(id);
+                    auto desired = recoveryDesiredPaused_.find(id);
+                    if (desired != recoveryDesiredPaused_.end())
+                    {
+                        if (!shutdownFinalized_)
+                        {
+                            if (desired->second)
+                                entry.second.pause();
+                            else
+                                entry.second.resume();
+                        }
+                        else
+                        {
+                            entry.second.pause();
+                        }
+                        recoveryDesiredPaused_.erase(desired);
+                    }
+
+                    std::cout
+                        << "[Recovery] Piece verification completed for torrent "
+                        << id << '\n';
+                }
+
+                break;
+            }
+
+            continue;
+        }
+        auto *saved = lt::alert_cast<lt::save_resume_data_alert>(alert);
+        auto *failed = lt::alert_cast<lt::save_resume_data_failed_alert>(alert);
         if (!saved && !failed)
             continue;
 
-        const auto& handle = saved ? saved->handle : failed->handle;
+        const auto &handle = saved ? saved->handle : failed->handle;
         // Match the actual handle, not just its numeric ID. Ignore removed torrents.
-        for (const auto& entry : torrents_)
+        for (const auto &entry : torrents_)
         {
             if (entry.second != handle)
                 continue;
@@ -598,7 +867,7 @@ void TorrentManager::processResumeDataAlerts()
                 writeResumeData(saved->params);
                 resumeSaveErrors_.erase(id);
             }
-            catch (const std::exception& e)
+            catch (const std::exception &e)
             {
                 resumeSaveErrors_[id] = e.what();
                 std::cerr << "[ResumeData] Checkpoint failed: " << e.what() << '\n';
@@ -609,13 +878,59 @@ void TorrentManager::processResumeDataAlerts()
     }
 }
 
-void TorrentManager::persistResumeData(const lt::torrent_handle& handle)
+void TorrentManager::advanceRecoveryChecks()
+{
+    const std::vector<std::uint32_t> pending(
+        pendingRecoveryChecks_.begin(), pendingRecoveryChecks_.end());
+    for (const auto id : pending)
+    {
+        if (recoveryCheckRequested_.count(id) > 0)
+            continue;
+
+        auto torrent = torrents_.find(id);
+        if (torrent == torrents_.end() || !torrent->second.is_valid())
+            continue;
+
+        const auto status = torrent->second.status();
+        if (status.state == lt::torrent_status::checking_files ||
+            status.state == lt::torrent_status::checking_resume_data)
+            continue;
+
+        // Discard completion of an initial resume-data check before this
+        // explicit recovery recheck is registered.
+        processResumeDataAlerts();
+        if (pendingRecoveryChecks_.count(id) == 0)
+            continue;
+
+        recoveryCheckRequested_.insert(id);
+        startRecoveryCheck(torrent->second);
+    }
+}
+
+void TorrentManager::startRecoveryCheck(const lt::torrent_handle &handle)
+{
+    // A paused handle does not reliably enter this libtorrent build's
+    // checking queue. stop_when_ready lets checking run, then force-stops the
+    // torrent before it can transfer data.
+    handle.set_flags(lt::torrent_flags::stop_when_ready);
+    handle.resume();
+    handle.force_recheck();
+}
+
+void TorrentManager::persistResumeData(const lt::torrent_handle &handle)
+{
+    persistResumeData(handle,
+        std::chrono::steady_clock::now() + std::chrono::seconds(10));
+}
+
+void TorrentManager::persistResumeData(
+    const lt::torrent_handle &handle,
+    std::chrono::steady_clock::time_point deadline)
 {
     if (!handle.is_valid())
         return;
 
     const auto id = static_cast<std::uint32_t>(handle.id());
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 
     auto waitForPending = [&]()
     {
@@ -662,6 +977,9 @@ void TorrentManager::removeTorrent(std::uint32_t torrentId)
     session_.remove_torrent(it->second);
     pendingResumeRequests_.erase(torrentId);
     resumeSaveErrors_.erase(torrentId);
+    pendingRecoveryChecks_.erase(torrentId);
+    recoveryCheckRequested_.erase(torrentId);
+    recoveryDesiredPaused_.erase(torrentId);
 
     // Remove its info-hash lookup entries.
     auto hashKeys = torrentHashKeys_.find(torrentId);
@@ -683,4 +1001,9 @@ void TorrentManager::removeTorrent(std::uint32_t torrentId)
     }
 
     torrents_.erase(it);
+}
+
+TorrentManager::~TorrentManager()
+{
+    shutdown();
 }

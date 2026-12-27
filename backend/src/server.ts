@@ -1,4 +1,3 @@
-
 import app from "./app.js";
 import {
   initializeEngine,
@@ -8,7 +7,7 @@ import {
   onEngineCrash,
   onEngineRecovered,
 } from "./engine/engine.client.js";
-import { recoverTorrents } from "./services/recovery.service.js";
+import { recoverTorrentsAndAcknowledge } from "./services/recovery.service.js";
 import { closeDatabase } from "./database/connection.js";
 import {
   shutdownStatisticsStream,
@@ -44,7 +43,10 @@ async function runRecoveryQueue(): Promise<void> {
     console.info("[Recovery] Starting coordinated torrent recovery...");
 
     try {
-      await recoverTorrents();
+      await recoverTorrentsAndAcknowledge(
+        () => generation === engineGeneration && isEngineAvailable(),
+        () => !isShuttingDown
+      );
     } catch (error) {
       // An outdated recovery must never affect a newer engine generation.
       if (
@@ -172,7 +174,12 @@ async function stopServer(reason: string): Promise<void> {
 
     if (server) {
       await new Promise<void>((resolve, reject) => {
-        server!.close((error) => {
+        const httpServer = server!;
+        const forceCloseTimer = setTimeout(() => {
+          httpServer.closeAllConnections();
+        }, 2000);
+        httpServer.close((error) => {
+          clearTimeout(forceCloseTimer);
           if (error) reject(error);
           else resolve();
         });

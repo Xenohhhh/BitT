@@ -16,7 +16,7 @@ const ENGINE_EXECUTABLE =
   process.env.ENGINE_EXECUTABLE_PATH ||
   path.join(
     ENGINE_DIR,
-    "build-verification-vcpkg",
+    "build-vcpkg2",
     "Release",
     "tcp_server.exe",
   );
@@ -30,8 +30,10 @@ const STARTUP_TIMEOUT_MS = 10000;
 const STARTUP_FORCE_KILL_MS = 2000;
 
 // Shutdown configuration
-const SHUTDOWN_TIMEOUT_MS = 7000;
-const FORCE_KILL_TIMEOUT_MS = 2000;
+// Engine checkpoints have an 18s budget plus session teardown margin. Allow
+// 30s for its acknowledged shutdown request, then 5s for forced termination.
+const SHUTDOWN_TIMEOUT_MS = 30000;
+const FORCE_KILL_TIMEOUT_MS = 5000;
 
 // Automatic restart configuration
 const MAX_RESTART_ATTEMPTS = 3;

@@ -1,4 +1,3 @@
-
 import { app } from "electron";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -9,7 +8,9 @@ const HEALTH_URL = `http://127.0.0.1:${BACKEND_PORT}/health`;
 
 const STARTUP_TIMEOUT_MS = 30_000;
 const HEALTH_CHECK_INTERVAL_MS = 500;
-const SHUTDOWN_TIMEOUT_MS = 15_000;
+// Backend HTTP/recovery drain is capped at 7s, engine shutdown at 30s,
+// followed by a 5s force-kill grace. Keep 13s for process and IPC cleanup.
+const SHUTDOWN_TIMEOUT_MS = 55_000;
 
 const MAX_RESTART_ATTEMPTS = 3;
 const RESTART_DELAYS_MS = [1000, 2000, 4000];

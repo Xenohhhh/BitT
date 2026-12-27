@@ -1,4 +1,3 @@
-
 import processManager from "./process_manager.js";
 import ipcClient from "./tcp_client.js";
 
@@ -158,3 +157,21 @@ processManager.onEngineCrash(() => {
 processManager.onEngineRestartFailed(() => {
   initialized = false;
 });
+
+// Acknowledge successful torrent recovery.
+export async function completeEngineRecovery(): Promise<void> {
+  if (!isEngineAvailable()) {
+    throw new Error("Engine is unavailable during recovery acknowledgement");
+  }
+
+  const response: unknown = await ipcClient.sendRequest("complete_recovery");
+
+  if (
+    typeof response !== "object" ||
+    response === null ||
+    !("success" in response) ||
+    response.success !== true
+  ) {
+    throw new Error("Engine did not acknowledge recovery completion");
+  }
+}

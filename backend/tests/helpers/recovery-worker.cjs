@@ -12,7 +12,7 @@ const stage = process.argv[2]
 const dbModule = require(path.join(backendRoot, 'dist/database/connection.js'))
 const repository = require(path.join(backendRoot, 'dist/repositories/torrent.repository.js'))
 const engineClient = require(path.join(backendRoot, 'dist/engine/engine.client.js'))
-const { recoverTorrents } = require(path.join(backendRoot, 'dist/services/recovery.service.js'))
+const { recoverTorrentsAndAcknowledge } = require(path.join(backendRoot, 'dist/services/recovery.service.js'))
 
 const paths = {
   active: 'C:/bitt-test/active.torrent',
@@ -21,6 +21,9 @@ const paths = {
 
 const calls = []
 const createdIds = new Set()
+let continueRecovery = true
+let currentGeneration = true
+let generationCheckCount = 0
 
 console.info = () => {}
 console.warn = () => {}
@@ -55,6 +58,11 @@ function seed() {
 }
 
 function installFakeEngine(mode) {
+  engineClient.completeEngineRecovery = async () => {
+    calls.push({ method: 'complete_recovery', params: {} })
+    if (mode === 'ack-failure') throw new Error('Simulated acknowledgement failure')
+  }
+
   engineClient.sendRecoveryEngineRequest = async (method, params = {}) => {
     calls.push({ method, params })
 
@@ -85,6 +93,8 @@ function installFakeEngine(mode) {
       }
 
       createdIds.add(torrentId)
+
+      if (mode === 'shutdown-cancel') continueRecovery = false
 
       return {
         success: true,
@@ -131,10 +141,20 @@ async function main() {
   const mode = stage.slice('recover:'.length)
   installFakeEngine(mode)
 
+  if (mode === 'zero') {
+    // Initialize the isolated database with no torrent records.
+    repository.findAll()
+  }
+
   let recoveryError = null
 
   try {
-    await recoverTorrents()
+    await recoverTorrentsAndAcknowledge(
+      () => mode === 'stale-generation'
+        ? ++generationCheckCount < 8
+        : currentGeneration,
+      () => continueRecovery
+    )
   } catch (error) {
     recoveryError = error instanceof Error ? error.message : String(error)
   }
@@ -144,6 +164,7 @@ async function main() {
     calls,
     createdIds: [...createdIds],
     recoveryError,
+    completionCalls: calls.filter(call => call.method === 'complete_recovery'),
   }
 }
 
