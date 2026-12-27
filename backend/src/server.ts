@@ -1,8 +1,20 @@
+
 import app from "./app.js";
-import { initializeEngine, shutdownEngine } from "./engine/engine.client.js";
+import {
+  initializeEngine,
+  shutdownEngine,
+  markEngineInitialized,
+  isEngineAvailable,
+  onEngineCrash,
+  onEngineRecovered,
+} from "./engine/engine.client.js";
 import { recoverTorrents } from "./services/recovery.service.js";
 import { closeDatabase } from "./database/connection.js";
-import { shutdownStatisticsStream } from "./services/statistics-stream.service.js";
+import {
+  shutdownStatisticsStream,
+  pauseStatisticsPolling,
+  resumeStatisticsPolling,
+} from "./services/statistics-stream.service.js";
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -10,16 +22,136 @@ let server: ReturnType<typeof app.listen> | null = null;
 let isShuttingDown = false;
 let shutdownRequested = false;
 
+// Recovery coordination.
+let engineGeneration = 0;
+let recoveryRequested = false;
+let recoveryTask: Promise<void> | null = null;
+
+// Run recovery operations serially.
+async function runRecoveryQueue(): Promise<void> {
+  while (recoveryRequested && !isShuttingDown) {
+    recoveryRequested = false;
+
+    const generation = engineGeneration;
+
+    if (!isEngineAvailable()) {
+      console.warn(
+        "[Recovery] Engine unavailable. Waiting for another recovery event."
+      );
+      continue;
+    }
+
+    console.info("[Recovery] Starting coordinated torrent recovery...");
+
+    try {
+      await recoverTorrents();
+    } catch (error) {
+      // An outdated recovery must never affect a newer engine generation.
+      if (
+        generation !== engineGeneration ||
+        !isEngineAvailable()
+      ) {
+        console.warn(
+          "[Recovery] Recovery interrupted by an engine lifecycle change."
+        );
+        continue;
+      }
+
+      throw error;
+    }
+
+    if (isShuttingDown) {
+      return;
+    }
+
+    // Do not mark an outdated engine generation as ready.
+    if (
+      generation !== engineGeneration ||
+      !isEngineAvailable()
+    ) {
+      console.warn(
+        "[Recovery] Engine changed during recovery. Discarding readiness."
+      );
+      continue;
+    }
+
+    markEngineInitialized();
+    resumeStatisticsPolling();
+
+    console.info(
+      "[Recovery] Torrent recovery completed. Backend is ready."
+    );
+  }
+}
+
+// Request recovery without allowing concurrent recovery operations.
+function requestRecovery(): Promise<void> {
+  recoveryRequested = true;
+
+  if (!recoveryTask) {
+    recoveryTask = runRecoveryQueue().finally(() => {
+      recoveryTask = null;
+
+      // Handle a request that arrived as the previous task was finishing.
+      if (recoveryRequested && !isShuttingDown) {
+        void requestRecovery().catch((error) => {
+          console.error(
+            "[Recovery] Queued recovery failed:",
+            error
+          );
+        });
+      }
+    });
+  }
+
+  return recoveryTask;
+}
+
+// Engine crash invalidates the current recovery generation.
+onEngineCrash(() => {
+  engineGeneration++;
+  recoveryRequested = false;
+
+  console.warn(
+    `[Recovery] Engine crashed. Generation is now ${engineGeneration}.`
+  );
+
+  pauseStatisticsPolling();
+});
+
+// Restore torrents after the process manager reconnects the engine.
+onEngineRecovered((event) => {
+  if (isShuttingDown) {
+    return;
+  }
+
+  console.info(
+    "[Recovery] Engine restarted. Requesting torrent recovery.",
+    event
+  );
+
+  void requestRecovery().catch((error) => {
+    console.error(
+      "[Recovery] Engine recovery failed. Backend remains unavailable:",
+      error
+    );
+  });
+});
+
 async function startServer(): Promise<void> {
   try {
     await initializeEngine();
+
     console.log("C++ engine initialized successfully");
 
-    await recoverTorrents();
+    // Startup recovery uses the same serialized coordinator.
+    await requestRecovery();
 
-    server = app.listen(PORT, "127.0.0.1", () => {
-      console.log(`Backend listening on port ${PORT}`);
-    });
+    if (!isShuttingDown) {
+      server = app.listen(PORT, "127.0.0.1", () => {
+        console.log(`Backend listening on port ${PORT}`);
+      });
+    }
   } catch (error) {
     console.error("Backend startup failed:", error);
     process.exitCode = 1;
@@ -31,13 +163,13 @@ async function stopServer(reason: string): Promise<void> {
   if (isShuttingDown) return;
 
   isShuttingDown = true;
+  recoveryRequested = false;
+
   console.log(`${reason}: Shutting down backend...`);
 
   try {
-    // Stop statistics polling and close active SSE connections.
     shutdownStatisticsStream();
 
-    // Stop accepting HTTP connections and wait for active requests.
     if (server) {
       await new Promise<void>((resolve, reject) => {
         server!.close((error) => {
@@ -49,10 +181,18 @@ async function stopServer(reason: string): Promise<void> {
       server = null;
     }
 
-    // Stop the C++ engine.
+    // Let an existing recovery operation finish before closing its dependencies.
+    if (recoveryTask) {
+      await recoveryTask.catch((error) => {
+        console.error(
+          "[Recovery] Recovery task ended during shutdown:",
+          error
+        );
+      });
+    }
+
     await shutdownEngine();
 
-    // Close the SQLite database.
     closeDatabase();
 
     process.stdin.pause();

@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS torrents (
     name TEXT NOT NULL,
     torrent_path TEXT NOT NULL,
     save_path TEXT NOT NULL,
+    total_size TEXT,
     info_hash_v1 TEXT,
     info_hash_v2 TEXT,
     desired_state TEXT NOT NULL DEFAULT 'paused'

@@ -7,7 +7,7 @@ import {
   type TorrentRecord
 } from "../repositories/torrent.repository.js";
 
-import { sendEngineRequest } from "../engine/engine.client.js";
+import { sendRecoveryEngineRequest } from "../engine/engine.client.js";
 
 interface EngineAddResult {
   torrentId: number;
@@ -15,10 +15,22 @@ interface EngineAddResult {
   alreadyExists: boolean;
 }
 
+interface RecoveryFailure {
+  torrentId: string;
+  torrentName: string;
+  reason: string;
+}
+
 function isObject(
   value: unknown
 ): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : String(error);
 }
 
 function getEngineAddResult(
@@ -66,12 +78,12 @@ function validateCommandResponse(
 
 async function recoverTorrent(
   torrent: TorrentRecord
-): Promise<void> {
+): Promise<RecoveryFailure | null> {
   let engineResult: EngineAddResult | undefined;
 
   try {
     // Re-add the torrent to the newly started engine.
-    const addResponse = await sendEngineRequest(
+    const addResponse = await sendRecoveryEngineRequest(
       "add_torrent",
       {
         torrentPath: torrent.torrent_path,
@@ -98,7 +110,7 @@ async function recoverTorrent(
     // Newly added torrents are paused by default.
     // Only resume torrents whose desired state was active.
     if (torrent.desired_state === "active") {
-      const resumeResponse = await sendEngineRequest(
+      const resumeResponse = await sendRecoveryEngineRequest(
         "resume_torrent",
         {
           torrentId: newEngineId
@@ -114,12 +126,16 @@ async function recoverTorrent(
     console.info(
       `[Recovery] Restored "${torrent.name}" (engine ID: ${newEngineId}, added: ${engineResult.added}, already exists: ${engineResult.alreadyExists}, desired state: ${torrent.desired_state})`
     );
+
+    return null;
   } catch (error) {
+    const reason = getErrorMessage(error);
+
     // Remove the engine handle only if this recovery operation
     // actually created it. Never remove a reused handle.
     if (engineResult?.added === true) {
       try {
-        await sendEngineRequest(
+        await sendRecoveryEngineRequest(
           "remove_torrent",
           {
             torrentId: engineResult.torrentId
@@ -142,12 +158,25 @@ async function recoverTorrent(
     }
 
     // Keep the permanent SQLite record, but clear its engine mapping.
-    clearEngineId(torrent.id);
+    try {
+      clearEngineId(torrent.id);
+    } catch (databaseError) {
+      console.error(
+        `[Recovery] Failed to clear engine mapping for "${torrent.name}":`,
+        databaseError
+      );
+    }
 
     console.error(
       `[Recovery] Failed to restore "${torrent.name}":`,
       error
     );
+
+    return {
+      torrentId: String(torrent.id),
+      torrentName: torrent.name,
+      reason
+    };
   }
 }
 
@@ -163,9 +192,36 @@ export async function recoverTorrents(): Promise<void> {
     `[Recovery] Found ${torrents.length} saved torrent(s)`
   );
 
+  const failures: RecoveryFailure[] = [];
+
+  // Attempt every torrent, even if an earlier restoration fails.
   for (const torrent of torrents) {
-    await recoverTorrent(torrent);
+    const failure = await recoverTorrent(torrent);
+
+    if (failure) {
+      failures.push(failure);
+    }
   }
+
+  if (failures.length > 0) {
+    console.error(
+      `[Recovery] Recovery incomplete: ${failures.length} of ${torrents.length} torrent(s) failed`
+    );
+
+    for (const failure of failures) {
+      console.error(
+        `[Recovery] Failed torrent "${failure.torrentName}" (DB ID: ${failure.torrentId}): ${failure.reason}`
+      );
+    }
+
+    throw new Error(
+      `Torrent recovery incomplete: ${failures.length} of ${torrents.length} torrent(s) failed`
+    );
+  }
+
+  console.info(
+    `[Recovery] Successfully restored all ${torrents.length} torrent(s)`
+  );
 
   console.info("[Recovery] Torrent recovery completed");
 }

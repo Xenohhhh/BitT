@@ -16,9 +16,9 @@ const ENGINE_EXECUTABLE =
   process.env.ENGINE_EXECUTABLE_PATH ||
   path.join(
     ENGINE_DIR,
-    "build-vcpkg2",
+    "build-verification-vcpkg",
     "Release",
-    "tcp_server.exe"
+    "tcp_server.exe",
   );
 
 // Process state
@@ -106,9 +106,7 @@ function terminateChildAndWait(child) {
       finalTimer = setTimeout(() => {
         if (child.exitCode === null && child.signalCode === null) {
           finish(
-            new Error(
-              "Engine process did not close after forced termination"
-            )
+            new Error("Engine process did not close after forced termination"),
           );
           return;
         }
@@ -122,9 +120,7 @@ function terminateChildAndWait(child) {
 // Start the C++ engine and wait for ENGINE_READY.
 function startEngine({ automatic = false } = {}) {
   if (engineProcess !== null) {
-    throw new Error(
-      `Cannot start engine: process is ${processState}`
-    );
+    throw new Error(`Cannot start engine: process is ${processState}`);
   }
 
   // A manual start begins a fresh lifecycle.
@@ -137,9 +133,7 @@ function startEngine({ automatic = false } = {}) {
   const token = process.env.BITT_IPC_TOKEN;
 
   if (!token) {
-    throw new Error(
-      "BITT_IPC_TOKEN must be set before starting the engine"
-    );
+    throw new Error("BITT_IPC_TOKEN must be set before starting the engine");
   }
 
   processState = "STARTING";
@@ -147,19 +141,21 @@ function startEngine({ automatic = false } = {}) {
   log.info(
     {
       event: "engine_starting",
-      executable: ENGINE_EXECUTABLE
+      executable: ENGINE_EXECUTABLE,
     },
-    "Starting C++ engine"
+    "Starting C++ engine",
   );
 
   const child = spawn(ENGINE_EXECUTABLE, [], {
     cwd: ENGINE_DIR,
     env: {
       ...process.env,
-      BITT_IPC_TOKEN: token
+      BITT_IPC_TOKEN: token,
+      BITT_DATA_DIR:
+        process.env.BITT_DATA_DIR || path.resolve(process.cwd(), "data"),
     },
     stdio: ["ignore", "pipe", "pipe"],
-    shell: false
+    shell: false,
   });
 
   engineProcess = child;
@@ -192,16 +188,16 @@ function startEngine({ automatic = false } = {}) {
       if (startupSettled) return;
 
       const error = new Error(
-        `C++ engine failed to become ready within ${STARTUP_TIMEOUT_MS}ms`
+        `C++ engine failed to become ready within ${STARTUP_TIMEOUT_MS}ms`,
       );
 
       log.error(
         {
           event: "engine_startup_timeout",
           pid: child.pid,
-          timeout_ms: STARTUP_TIMEOUT_MS
+          timeout_ms: STARTUP_TIMEOUT_MS,
         },
-        error.message
+        error.message,
       );
 
       rejectStartup(error);
@@ -213,9 +209,9 @@ function startEngine({ automatic = false } = {}) {
           log.warn(
             {
               event: "engine_startup_force_kill",
-              pid: child.pid
+              pid: child.pid,
             },
-            "Unready engine did not terminate. Forcing termination"
+            "Unready engine did not terminate. Forcing termination",
           );
 
           child.kill("SIGKILL");
@@ -225,7 +221,7 @@ function startEngine({ automatic = false } = {}) {
 
     // Capture stdout and detect readiness.
     const stdoutReader = readline.createInterface({
-      input: child.stdout
+      input: child.stdout,
     });
 
     stdoutReader.on("line", (line) => {
@@ -233,23 +229,20 @@ function startEngine({ automatic = false } = {}) {
         {
           event: "engine_stdout",
           pid: child.pid,
-          output: line
+          output: line,
         },
-        "C++ engine output"
+        "C++ engine output",
       );
 
-      if (
-        line.trim() === "ENGINE_READY" &&
-        processState === "STARTING"
-      ) {
+      if (line.trim() === "ENGINE_READY" && processState === "STARTING") {
         processState = "READY";
 
         log.info(
           {
             event: "engine_ready",
-            pid: child.pid
+            pid: child.pid,
           },
-          "C++ engine is ready to accept connections"
+          "C++ engine is ready to accept connections",
         );
 
         resolveStartup();
@@ -258,7 +251,7 @@ function startEngine({ automatic = false } = {}) {
 
     // Capture stderr.
     const stderrReader = readline.createInterface({
-      input: child.stderr
+      input: child.stderr,
     });
 
     stderrReader.on("line", (line) => {
@@ -266,9 +259,9 @@ function startEngine({ automatic = false } = {}) {
         {
           event: "engine_stderr",
           pid: child.pid,
-          output: line
+          output: line,
         },
-        "C++ engine error output"
+        "C++ engine error output",
       );
     });
 
@@ -278,9 +271,9 @@ function startEngine({ automatic = false } = {}) {
         {
           event: "engine_process_created",
           pid: child.pid,
-          executable: ENGINE_EXECUTABLE
+          executable: ENGINE_EXECUTABLE,
         },
-        "C++ engine process created"
+        "C++ engine process created",
       );
     });
 
@@ -290,9 +283,9 @@ function startEngine({ automatic = false } = {}) {
         {
           event: "engine_process_error",
           pid: child.pid,
-          err
+          err,
         },
-        "C++ process error"
+        "C++ process error",
       );
 
       rejectStartup(err);
@@ -305,14 +298,12 @@ function startEngine({ automatic = false } = {}) {
           event: "engine_process_exit",
           pid: child.pid,
           exit_code: code,
-          signal
+          signal,
         },
-        "C++ engine process exited"
+        "C++ engine process exited",
       );
 
-      const unexpectedExit =
-        processState !== "STOPPING" &&
-        !restartCancelled;
+      const unexpectedExit = processState !== "STOPPING" && !restartCancelled;
 
       if (unexpectedExit) {
         clearStableRuntimeTimer();
@@ -322,28 +313,24 @@ function startEngine({ automatic = false } = {}) {
           code,
           signal,
           pid: child.pid,
-          message: "C++ engine terminated unexpectedly"
+          message: "C++ engine terminated unexpectedly",
         };
 
         log.error(
           {
             event: "engine_crash",
-            ...failure
+            ...failure,
           },
-          failure.message
+          failure.message,
         );
 
-        ipcClient.handleEngineCrash(
-          new Error(failure.message)
-        );
+        ipcClient.handleEngineCrash(new Error(failure.message));
 
         processEvents.emit("engineCrash", failure);
       }
 
       rejectStartup(
-        new Error(
-          `C++ engine exited. Code: ${code}, Signal: ${signal}`
-        )
+        new Error(`C++ engine exited. Code: ${code}, Signal: ${signal}`),
       );
     });
 
@@ -354,9 +341,9 @@ function startEngine({ automatic = false } = {}) {
           event: "engine_process_closed",
           pid: child.pid,
           exit_code: code,
-          signal
+          signal,
         },
-        "C++ engine process and stdio streams closed"
+        "C++ engine process and stdio streams closed",
       );
 
       clearTimeout(forceKillTimer);
@@ -369,16 +356,10 @@ function startEngine({ automatic = false } = {}) {
         }
       }
 
-      rejectStartup(
-        new Error("C++ engine closed before becoming ready")
-      );
+      rejectStartup(new Error("C++ engine closed before becoming ready"));
 
       // Start recovery only after the old process has fully closed.
-      if (
-        processState === "FAILED" &&
-        !restartCancelled &&
-        !shutdownPromise
-      ) {
+      if (processState === "FAILED" && !restartCancelled && !shutdownPromise) {
         scheduleAutomaticRestart();
       }
     });
@@ -397,9 +378,9 @@ function scheduleAutomaticRestart() {
       log.error(
         {
           event: "engine_recovery_failed",
-          err
+          err,
         },
-        "Automatic engine recovery failed"
+        "Automatic engine recovery failed",
       );
 
       processState = "FAILED";
@@ -418,9 +399,9 @@ async function recoverEngine() {
   log.warn(
     {
       event: "engine_recovery_started",
-      max_attempts: MAX_RESTART_ATTEMPTS
+      max_attempts: MAX_RESTART_ATTEMPTS,
     },
-    "Starting automatic engine recovery"
+    "Starting automatic engine recovery",
   );
 
   while (
@@ -438,9 +419,9 @@ async function recoverEngine() {
         event: "engine_restart_scheduled",
         attempt,
         max_attempts: MAX_RESTART_ATTEMPTS,
-        delay_ms: waitMs
+        delay_ms: waitMs,
       },
-      "Scheduling engine restart"
+      "Scheduling engine restart",
     );
 
     await delay(waitMs);
@@ -464,23 +445,21 @@ async function recoverEngine() {
       const response = await ipcClient.sendRequest("get_status");
 
       if (!response || response.status !== "UP") {
-        throw new Error(
-          "Engine restarted but health verification failed"
-        );
+        throw new Error("Engine restarted but health verification failed");
       }
 
       log.info(
         {
           event: "engine_recovery_completed",
           attempt,
-          pid: engineProcess?.pid
+          pid: engineProcess?.pid,
         },
-        "Engine recovered and IPC connection restored"
+        "Engine recovered and IPC connection restored",
       );
 
       processEvents.emit("engineRecovered", {
         attempt,
-        pid: engineProcess?.pid
+        pid: engineProcess?.pid,
       });
 
       // Reset retry counter only if this same engine remains READY.
@@ -499,9 +478,9 @@ async function recoverEngine() {
           log.debug(
             {
               event: "engine_restart_counter_reset_skipped",
-              process_state: processState
+              process_state: processState,
             },
-            "Stable runtime reset skipped because engine is no longer active"
+            "Stable runtime reset skipped because engine is no longer active",
           );
           return;
         }
@@ -511,23 +490,22 @@ async function recoverEngine() {
         log.info(
           {
             event: "engine_restart_counter_reset",
-            stable_runtime_ms: STABLE_RUNTIME_MS
+            stable_runtime_ms: STABLE_RUNTIME_MS,
           },
-          "Engine remained stable. Restart counter reset"
+          "Engine remained stable. Restart counter reset",
         );
       }, STABLE_RUNTIME_MS);
 
       return;
-
     } catch (err) {
       log.error(
         {
           event: "engine_restart_attempt_failed",
           attempt,
           max_attempts: MAX_RESTART_ATTEMPTS,
-          err
+          err,
         },
-        "Engine restart attempt failed"
+        "Engine restart attempt failed",
       );
 
       // Ensure a partially started process is terminated before retrying.
@@ -543,9 +521,9 @@ async function recoverEngine() {
             {
               event: "restart_process_cleanup_failed",
               pid: failedChild.pid,
-              err: cleanupError
+              err: cleanupError,
             },
-            "Could not confirm engine process termination"
+            "Could not confirm engine process termination",
           );
 
           throw cleanupError;
@@ -562,9 +540,9 @@ async function recoverEngine() {
         log.warn(
           {
             event: "restart_ipc_cleanup_failed",
-            err: disconnectError
+            err: disconnectError,
           },
-          "IPC cleanup after restart failure failed"
+          "IPC cleanup after restart failure failed",
         );
       }
 
@@ -576,15 +554,15 @@ async function recoverEngine() {
     processState = "FAILED";
 
     const error = new Error(
-      `Engine recovery exhausted ${MAX_RESTART_ATTEMPTS} attempts`
+      `Engine recovery exhausted ${MAX_RESTART_ATTEMPTS} attempts`,
     );
 
     log.error(
       {
         event: "engine_restart_exhausted",
-        attempts: restartAttempts
+        attempts: restartAttempts,
       },
-      error.message
+      error.message,
     );
 
     processEvents.emit("engineRestartFailed", error);
@@ -610,9 +588,7 @@ function stopEngine() {
 
   if (processState !== "READY") {
     return Promise.reject(
-      new Error(
-        `Cannot gracefully stop engine: process is ${processState}`
-      )
+      new Error(`Cannot gracefully stop engine: process is ${processState}`),
     );
   }
 
@@ -621,9 +597,9 @@ function stopEngine() {
   log.info(
     {
       event: "engine_shutdown_started",
-      pid: child.pid
+      pid: child.pid,
     },
-    "Engine shutdown initiated"
+    "Engine shutdown initiated",
   );
 
   shutdownPromise = (async () => {
@@ -647,19 +623,15 @@ function stopEngine() {
           {
             event: "engine_force_kill",
             pid: child.pid,
-            timeout_ms: SHUTDOWN_TIMEOUT_MS
+            timeout_ms: SHUTDOWN_TIMEOUT_MS,
           },
-          "Engine did not close in time. Forcing termination"
+          "Engine did not close in time. Forcing termination",
         );
 
         child.kill("SIGKILL");
 
         finalTimer = setTimeout(() => {
-          reject(
-            new Error(
-              "Engine failed to close after forced termination"
-            )
-          );
+          reject(new Error("Engine failed to close after forced termination"));
         }, FORCE_KILL_TIMEOUT_MS);
       }, SHUTDOWN_TIMEOUT_MS);
     });
@@ -670,27 +642,24 @@ function stopEngine() {
       const response = await ipcClient.shutdownEngine();
 
       if (!response || response.success !== true) {
-        throw new Error(
-          "C++ engine did not acknowledge shutdown"
-        );
+        throw new Error("C++ engine did not acknowledge shutdown");
       }
 
       log.info(
         {
           event: "engine_shutdown_acknowledged",
-          pid: child.pid
+          pid: child.pid,
         },
-        "C++ engine accepted shutdown request"
+        "C++ engine accepted shutdown request",
       );
-
     } catch (err) {
       log.error(
         {
           event: "graceful_shutdown_failed",
           pid: child.pid,
-          err
+          err,
         },
-        "Graceful shutdown request failed"
+        "Graceful shutdown request failed",
       );
 
       if (engineProcess === child) {
@@ -699,15 +668,10 @@ function stopEngine() {
     }
 
     try {
-      const result = await Promise.race([
-        closePromise,
-        forceKillPromise
-      ]);
+      const result = await Promise.race([closePromise, forceKillPromise]);
 
       if (!result) {
-        throw new Error(
-          "Engine process reference was cleared unexpectedly"
-        );
+        throw new Error("Engine process reference was cleared unexpectedly");
       }
 
       log.info(
@@ -715,20 +679,18 @@ function stopEngine() {
           event: "engine_shutdown_completed",
           pid: child.pid,
           exit_code: result.code,
-          signal: result.signal
+          signal: result.signal,
         },
-        "Engine shutdown completed"
+        "Engine shutdown completed",
       );
 
       processState = "STOPPED";
 
       return result;
-
     } finally {
       clearTimeout(forceKillTimer);
       clearTimeout(finalTimer);
     }
-
   })().finally(async () => {
     try {
       await ipcClient.disconnect();
@@ -736,9 +698,9 @@ function stopEngine() {
       log.error(
         {
           event: "ipc_cleanup_failed",
-          err
+          err,
         },
-        "IPC connection cleanup failed"
+        "IPC connection cleanup failed",
       );
     }
 
@@ -799,5 +761,5 @@ module.exports = {
   getRestartAttempts,
   onEngineCrash,
   onEngineRecovered,
-  onEngineRestartFailed
+  onEngineRestartFailed,
 };

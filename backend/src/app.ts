@@ -1,6 +1,10 @@
 
 import express from "express";
 import torrentRoutes from "./routes/torrent.routes.js";
+import {
+  isEngineInitialized,
+  isEngineAvailable
+} from "./engine/engine.client.js";
 
 const app = express();
 
@@ -38,14 +42,45 @@ app.use((req, res, next) => {
 app.use(express.json());
 
 // Backend health endpoint.
+// Backend readiness endpoint.
 app.get("/health", (_req, res) => {
-  res.status(200).json({
-    success: true,
+  const engineAvailable = isEngineAvailable();
+  const ready = isEngineInitialized() && engineAvailable;
+
+  res.status(ready ? 200 : 503).json({
+    success: ready,
     service: "bitt-backend",
-    status: "UP",
+    status: ready ? "UP" : "RECOVERING",
+    engineAvailable,
+    ready
   });
 });
 
 app.use("/api/torrents", torrentRoutes);
+
+app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (res.headersSent) {
+    return;
+  }
+
+  const serviceError =
+    typeof error === "object" && error !== null && "statusCode" in error
+      ? error as { statusCode?: unknown; message?: unknown }
+      : null;
+  const statusCode =
+    typeof serviceError?.statusCode === "number" &&
+    serviceError.statusCode >= 400 &&
+    serviceError.statusCode <= 599
+      ? serviceError.statusCode
+      : 500;
+  const message =
+    typeof serviceError?.message === "string"
+      ? serviceError.message
+      : error instanceof Error
+        ? error.message
+        : "Internal server error";
+
+  res.status(statusCode).json({ success: false, message });
+});
 
 export default app;

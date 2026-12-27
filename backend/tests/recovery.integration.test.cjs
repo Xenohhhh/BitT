@@ -71,6 +71,8 @@ test('SQLite records and desired states survive a full Node process restart', ()
   assert.equal(paused.desired_state, 'paused')
   assert.equal(active.info_hash_v1, 'a'.repeat(40))
   assert.equal(paused.info_hash_v2, 'b'.repeat(64))
+  assert.equal(active.total_size, '9007199254740993')
+  assert.equal(paused.total_size, '0')
   assert.ok(active.created_at && active.updated_at)
   assert.equal(active.save_path, 'C:/bitt-test/downloads')
 }))
@@ -85,7 +87,7 @@ test('recovery changes engine IDs but preserves UUIDs, paths and hashes', () => 
   assert.equal(byId(after, PAUSED_ID).engine_id, 502)
   for (const original of before) {
     const recovered = byId(after, original.id)
-    for (const key of ['id', 'name', 'torrent_path', 'save_path', 'info_hash_v1', 'info_hash_v2', 'desired_state', 'created_at']) {
+    for (const key of ['id', 'name', 'torrent_path', 'save_path', 'total_size', 'info_hash_v1', 'info_hash_v2', 'desired_state', 'created_at']) {
       assert.equal(recovered[key], original[key], `${key} should survive recovery`)
     }
   }

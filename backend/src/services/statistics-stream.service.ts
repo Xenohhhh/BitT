@@ -1,6 +1,6 @@
 
 import type { Response } from "express";
-import { getAllTorrentStatistics } from "./statistics.service.js";
+import { getVersionedTorrentStatistics } from "./statistics.service.js";
 
 const POLL_INTERVAL_MS = 1000;
 const HEARTBEAT_INTERVAL_MS = 15000;
@@ -10,33 +10,48 @@ const clients = new Set<Response>();
 let pollingTimer: ReturnType<typeof setInterval> | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let isPolling = false;
+let isPaused = false;
 let isShuttingDown = false;
 
 function sendEvent(
   client: Response,
   event: string,
   data: unknown,
+  id?: number,
 ): void {
   if (client.writableEnded || client.destroyed) {
     return;
   }
 
+  if (id !== undefined) {
+    client.write(`id: ${id}\n`);
+  }
   client.write(`event: ${event}\n`);
   client.write(`data: ${JSON.stringify(data)}\n\n`);
 }
 
 async function broadcastStatistics(): Promise<void> {
-  if (isShuttingDown || isPolling || clients.size === 0) {
+  if (
+    isShuttingDown ||
+    isPaused ||
+    isPolling ||
+    clients.size === 0
+  ) {
     return;
   }
 
   isPolling = true;
 
   try {
-    const torrents = await getAllTorrentStatistics();
+    const snapshot = await getVersionedTorrentStatistics();
+
+    // Recovery may have started while statistics were being fetched.
+    if (isPaused || isShuttingDown) {
+      return;
+    }
 
     for (const client of clients) {
-      sendEvent(client, "torrents", torrents);
+      sendEvent(client, "torrents", snapshot.torrents, snapshot.version);
     }
   } catch (error) {
     console.error("Failed to broadcast torrent statistics:", error);
@@ -77,8 +92,28 @@ function stopBroadcasting(): void {
   }
 }
 
+// Pause statistics requests while the engine is unavailable or recovering.
+export function pauseStatisticsPolling(): void {
+  isPaused = true;
+}
+
+// Resume polling after torrent recovery has completed.
+export function resumeStatisticsPolling(): void {
+  if (isShuttingDown) {
+    return;
+  }
+
+  isPaused = false;
+
+  if (clients.size > 0) {
+    startBroadcasting();
+    void broadcastStatistics();
+  }
+}
+
 export function shutdownStatisticsStream(): void {
   isShuttingDown = true;
+  isPaused = true;
 
   stopBroadcasting();
 
