@@ -9,6 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Find dependencies
 find_package(LibtorrentRasterbar CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
+find_package(Threads REQUIRED)
 
 # Structured logging
 include(FetchContent)
@@ -123,6 +124,15 @@ if(WIN32)
     add_compile_definitions(_WIN32_WINNT=0x0A00)
 endif()
 
+# Thread support for targets using TorrentManager.
+foreach(target IN ITEMS
+    tcp_server
+    torrent_manager_test
+    torrent_add_test
+    torrent_duplicate_test
+)
+    target_link_libraries(${target} PRIVATE Threads::Threads)
+endforeach()
 include(CTest)
 
 # Register self-contained tests with CTest.
