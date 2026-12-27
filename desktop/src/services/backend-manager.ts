@@ -11,11 +11,48 @@ const STARTUP_TIMEOUT_MS = 30_000;
 const HEALTH_CHECK_INTERVAL_MS = 500;
 const SHUTDOWN_TIMEOUT_MS = 15_000;
 
+const MAX_RESTART_ATTEMPTS = 3;
+const RESTART_DELAYS_MS = [1000, 2000, 4000];
+const STABLE_RUNTIME_MS = 60_000;
+
 let backendProcess: ChildProcess | null = null;
 let stopping = false;
+let restartPromise: Promise<void> | null = null;
+let restartAttempts = 0;
+let recoveryAbortController: AbortController | null = null;
+
+function waitWithSignal(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<"completed" | "aborted"> {
+  if (signal?.aborted) {
+    return Promise.resolve("aborted");
+  }
+
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve("aborted");
+    };
+
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve("completed");
+    }, ms);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function abortRecoveryWaits(): void {
+  if (recoveryAbortController) {
+    recoveryAbortController.abort();
+    recoveryAbortController = null;
+  }
+}
 
 function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return waitWithSignal(ms).then(() => undefined);
 }
 
 function getBackendPaths() {
@@ -23,15 +60,8 @@ function getBackendPaths() {
     const resourcesPath = process.resourcesPath;
 
     return {
-      nodeExecutable: path.join(
-        resourcesPath,
-        "runtime",
-        "node.exe",
-      ),
-      backendDirectory: path.join(
-        resourcesPath,
-        "backend",
-      ),
+      nodeExecutable: path.join(resourcesPath, "runtime", "node.exe"),
+      backendDirectory: path.join(resourcesPath, "backend"),
       backendEntry: path.join(
         resourcesPath,
         "backend",
@@ -43,10 +73,7 @@ function getBackendPaths() {
         "engine",
         "tcp_server.exe",
       ),
-      dataDirectory: path.join(
-        app.getPath("userData"),
-        "data",
-      ),
+      dataDirectory: path.join(app.getPath("userData"), "data"),
     };
   }
 
@@ -56,11 +83,7 @@ function getBackendPaths() {
   return {
     nodeExecutable: "node",
     backendDirectory,
-    backendEntry: path.join(
-      backendDirectory,
-      "dist",
-      "server.js",
-    ),
+    backendEntry: path.join(backendDirectory, "dist", "server.js"),
     engineExecutable: path.join(
       projectRoot,
       "engine",
@@ -82,12 +105,20 @@ function waitForBackendExit(child: ChildProcess): Promise<void> {
   });
 }
 
-async function waitForBackendReady(child: ChildProcess): Promise<void> {
+async function waitForBackendReady(
+  child: ChildProcess,
+  getSpawnError: () => Error | null,
+): Promise<void> {
   const startedAt = Date.now();
 
   while (Date.now() - startedAt < STARTUP_TIMEOUT_MS) {
     if (stopping) {
       throw new Error("Backend startup cancelled");
+    }
+
+    const spawnError = getSpawnError();
+    if (spawnError) {
+      throw spawnError;
     }
 
     if (child.exitCode !== null || child.signalCode !== null) {
@@ -101,6 +132,11 @@ async function waitForBackendReady(child: ChildProcess): Promise<void> {
 
       if (response.ok) {
         const body: unknown = await response.json();
+
+        const postFetchError = getSpawnError();
+        if (postFetchError) {
+          throw postFetchError;
+        }
 
         if (
           typeof body === "object" &&
@@ -116,7 +152,7 @@ async function waitForBackendReady(child: ChildProcess): Promise<void> {
         }
       }
     } catch {
-      // The backend may still be starting.
+      // Backend may still be starting.
     }
 
     await delay(HEALTH_CHECK_INTERVAL_MS);
@@ -127,12 +163,14 @@ async function waitForBackendReady(child: ChildProcess): Promise<void> {
   );
 }
 
-export async function startBackend(): Promise<void> {
+async function launchBackendProcess(): Promise<ChildProcess> {
   if (backendProcess) {
     throw new Error("Backend process is already running");
   }
 
-  stopping = false;
+  if (stopping) {
+    throw new Error("Cannot start backend during shutdown");
+  }
 
   const paths = getBackendPaths();
   const backendToken = randomBytes(32).toString("hex");
@@ -154,6 +192,8 @@ export async function startBackend(): Promise<void> {
   });
 
   backendProcess = child;
+  let spawnError: Error | null = null;
+  let isReady = false;
 
   child.stdout?.on("data", (data: Buffer) => {
     process.stdout.write(`[Backend] ${data.toString()}`);
@@ -164,6 +204,7 @@ export async function startBackend(): Promise<void> {
   });
 
   child.on("error", (error) => {
+    spawnError = error;
     console.error("[Backend] Process error:", error);
   });
 
@@ -173,15 +214,36 @@ export async function startBackend(): Promise<void> {
     if (backendProcess === child) {
       backendProcess = null;
     }
+
+    if (!stopping && isReady) {
+      console.error(
+        "[Backend] Backend terminated unexpectedly",
+        { code, signal },
+      );
+
+      scheduleBackendRecovery();
+    }
   });
 
   try {
-    await waitForBackendReady(child);
+    await waitForBackendReady(child, () => spawnError);
+
+    if (stopping) {
+      throw new Error("Backend startup cancelled");
+    }
+
+    if (child.exitCode !== null || child.signalCode !== null || backendProcess !== child) {
+      throw new Error("Backend exited before becoming ready");
+    }
+
+    isReady = true;
     console.info("[Backend] Backend is ready");
+
+    return child;
   } catch (error) {
     console.error("[Backend] Startup failed:", error);
 
-    if (child.exitCode === null && child.signalCode === null) {
+    if (child.exitCode === null && child.signalCode === null && !spawnError) {
       child.kill();
       await waitForBackendExit(child);
     }
@@ -194,31 +256,179 @@ export async function startBackend(): Promise<void> {
   }
 }
 
+function scheduleBackendRecovery(): void {
+  if (restartPromise || stopping) {
+    return;
+  }
+
+  restartPromise = recoverBackend().finally(() => {
+    restartPromise = null;
+  });
+}
+
+async function recoverBackend(): Promise<void> {
+  console.warn("[Backend] Starting automatic backend recovery");
+
+  const abortController = new AbortController();
+  recoveryAbortController = abortController;
+
+  try {
+    while (
+      restartAttempts < MAX_RESTART_ATTEMPTS &&
+      !stopping
+    ) {
+      const attempt = restartAttempts + 1;
+      const waitMs = RESTART_DELAYS_MS[restartAttempts];
+
+      restartAttempts++;
+
+      console.info(
+        `[Backend] Restart attempt ${attempt}/${MAX_RESTART_ATTEMPTS} in ${waitMs}ms`,
+      );
+
+      const waitResult = await waitWithSignal(waitMs, abortController.signal);
+
+      if (waitResult === "aborted" || stopping) {
+        return;
+      }
+
+      try {
+        const child = await launchBackendProcess();
+
+        if (stopping) {
+          return;
+        }
+
+        console.info(
+          `[Backend] Automatic recovery succeeded (attempt ${attempt})`,
+        );
+
+        // Monitor this process for the stable-runtime threshold.
+        // Abort the timer immediately when the child exits or shutdown begins.
+        const monitorAbort = new AbortController();
+        const onShutdownAbort = () => monitorAbort.abort();
+        abortController.signal.addEventListener("abort", onShutdownAbort, { once: true });
+
+        let outcome: "exited" | "stable" | "aborted";
+        try {
+          outcome = await Promise.race([
+            waitForBackendExit(child).then(() => "exited" as const),
+            waitWithSignal(STABLE_RUNTIME_MS, monitorAbort.signal).then((result) =>
+              result === "completed" ? ("stable" as const) : ("aborted" as const),
+            ),
+          ]);
+        } finally {
+          abortController.signal.removeEventListener("abort", onShutdownAbort);
+          monitorAbort.abort();
+        }
+
+        if (stopping || outcome === "aborted") {
+          return;
+        }
+
+        if (
+          outcome === "stable" &&
+          backendProcess === child &&
+          child.exitCode === null &&
+          child.signalCode === null
+        ) {
+          restartAttempts = 0;
+
+          console.info(
+            "[Backend] Stable runtime reached. Restart counter reset.",
+          );
+
+          return;
+        }
+
+        console.warn(
+          "[Backend] Recovered backend exited before reaching stable runtime.",
+        );
+        // Continue the recovery loop to consume remaining retry attempts.
+      } catch (error) {
+        if (stopping) {
+          return;
+        }
+
+        console.error(
+          `[Backend] Recovery attempt ${attempt} failed:`,
+          error,
+        );
+      }
+    }
+
+    if (!stopping) {
+      console.error(
+        `[Backend] Recovery exhausted ${MAX_RESTART_ATTEMPTS} attempts.`,
+      );
+    }
+  } finally {
+    if (recoveryAbortController === abortController) {
+      recoveryAbortController = null;
+    }
+  }
+}
+
+export async function startBackend(): Promise<void> {
+  if (backendProcess || restartPromise) {
+    throw new Error("Backend lifecycle is already active");
+  }
+
+  stopping = false;
+  restartAttempts = 0;
+
+  await launchBackendProcess();
+}
+
 export async function stopBackend(): Promise<void> {
+  stopping = true;
+  abortRecoveryWaits();
+
+  console.info("[Backend] Shutdown requested");
+
   const child = backendProcess;
 
-  if (!child) return;
+  if (!child) {
+    if (restartPromise) {
+      await restartPromise;
+    }
 
-  stopping = true;
+    return;
+  }
+
   console.info("[Backend] Requesting graceful shutdown");
 
   if (child.exitCode === null && child.signalCode === null) {
     child.stdin?.write("SHUTDOWN\n");
 
-    const exited = await Promise.race([
-      waitForBackendExit(child).then(() => true),
-      delay(SHUTDOWN_TIMEOUT_MS).then(() => false),
-    ]);
+    const shutdownAbort = new AbortController();
+    let exited: boolean;
+    try {
+      exited = await Promise.race([
+        waitForBackendExit(child).then(() => true),
+        waitWithSignal(SHUTDOWN_TIMEOUT_MS, shutdownAbort.signal).then(() => false),
+      ]);
+    } finally {
+      shutdownAbort.abort();
+    }
 
     if (!exited && child.exitCode === null && child.signalCode === null) {
-      console.error("[Backend] Graceful shutdown timed out; terminating");
+      console.error(
+        "[Backend] Graceful shutdown timed out; terminating",
+      );
+
       child.kill();
+
       await waitForBackendExit(child);
     }
   }
 
   if (backendProcess === child) {
     backendProcess = null;
+  }
+
+  if (restartPromise) {
+    await restartPromise;
   }
 
   console.info("[Backend] Shutdown finished");

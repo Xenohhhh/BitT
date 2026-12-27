@@ -1,6 +1,8 @@
 import { app, BrowserWindow, session, ipcMain, dialog } from "electron";
 import { configureSessionSecurity } from "./config/security";
 import { startBackend, stopBackend } from "./services/backend-manager";
+import { access, stat } from "node:fs/promises";
+import { constants } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -22,6 +24,11 @@ let mainWindow: BrowserWindow | null = null;
 let isQuitting = false;
 let shutdownStarted = false;
 
+type PickerResult =
+  | { status: "selected"; path: string }
+  | { status: "canceled" }
+  | { status: "error"; message: string };
+
 function isTrustedURL(url: string): boolean {
   try {
     const parsedURL = new URL(url);
@@ -41,30 +48,123 @@ function isTrustedURL(url: string): boolean {
 }
 
 function registerIPCHandlers(): void {
+  const isTrustedSender = (event: Electron.IpcMainInvokeEvent): boolean => {
+    const senderFrame = event.senderFrame;
+
+    return Boolean(
+      senderFrame &&
+        isTrustedURL(senderFrame.url),
+    );
+  };
+
   ipcMain.handle(
     "dialog:open-torrent-file",
-    async (event): Promise<string | null> => {
-      const senderURL = event.senderFrame?.url;
-
-      if (!senderURL || !isTrustedURL(senderURL)) {
-        throw new Error("Untrusted IPC sender");
+    async (event): Promise<PickerResult> => {
+      if (!isTrustedSender(event)) {
+        return { status: "error", message: "The file picker request was rejected." };
       }
 
-      const result = await dialog.showOpenDialog({
-        properties: ["openFile"],
-        filters: [
-          {
-            name: "Torrent Files",
-            extensions: ["torrent"],
-          },
-        ],
-      });
+      try {
+        const result = mainWindow && !mainWindow.isDestroyed()
+          ? await dialog.showOpenDialog(mainWindow, {
+              properties: ["openFile"],
+              filters: [{ name: "Torrent Files", extensions: ["torrent"] }],
+            })
+          : await dialog.showOpenDialog({
+              properties: ["openFile"],
+              filters: [{ name: "Torrent Files", extensions: ["torrent"] }],
+            });
 
-      if (result.canceled || result.filePaths.length === 0) {
+        if (result.canceled || result.filePaths.length === 0) {
+          return { status: "canceled" };
+        }
+
+        const selectedPath = result.filePaths[0];
+        if (
+          !selectedPath ||
+          !path.isAbsolute(selectedPath) ||
+          path.extname(selectedPath).toLowerCase() !== ".torrent"
+        ) {
+          return { status: "error", message: "Select a valid .torrent file." };
+        }
+
+        const selectedFile = await stat(selectedPath);
+        await access(selectedPath, constants.R_OK);
+        if (!selectedFile.isFile()) {
+          return { status: "error", message: "The selected torrent file is not readable." };
+        }
+
+        return { status: "selected", path: selectedPath };
+      } catch (error) {
+        console.error("[Electron] Unable to open torrent file picker:", error);
+        return { status: "error", message: "Unable to open the torrent file picker." };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "dialog:open-download-directory",
+    async (event): Promise<PickerResult> => {
+      if (!isTrustedSender(event)) {
+        return { status: "error", message: "The folder picker request was rejected." };
+      }
+
+      try {
+        const result = mainWindow && !mainWindow.isDestroyed()
+          ? await dialog.showOpenDialog(mainWindow, {
+              properties: ["openDirectory"],
+            })
+          : await dialog.showOpenDialog({
+              properties: ["openDirectory"],
+            });
+
+        if (result.canceled || result.filePaths.length === 0) {
+          return { status: "canceled" };
+        }
+
+        const selectedPath = result.filePaths[0];
+        if (!selectedPath || !path.isAbsolute(selectedPath)) {
+          return { status: "error", message: "Select a valid download directory." };
+        }
+
+        const selectedDirectory = await stat(selectedPath);
+        await access(
+          selectedPath,
+          constants.R_OK | constants.W_OK | constants.X_OK,
+        );
+        if (!selectedDirectory.isDirectory()) {
+          return { status: "error", message: "The selected location is not a usable directory." };
+        }
+
+        return { status: "selected", path: selectedPath };
+      } catch (error) {
+        console.error("[Electron] Unable to open download folder picker:", error);
+        return { status: "error", message: "Unable to open or use the selected download directory." };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "dialog:get-default-download-directory",
+    async (event): Promise<string | null> => {
+      if (!isTrustedSender(event)) {
         return null;
       }
 
-      return result.filePaths[0] ?? null;
+      try {
+        const downloadDirectory = app.getPath("downloads");
+        const directory = await stat(downloadDirectory);
+
+        if (!directory.isDirectory()) {
+          return null;
+        }
+
+        await access(downloadDirectory, constants.R_OK | constants.W_OK | constants.X_OK);
+        return downloadDirectory;
+      } catch (error) {
+        console.error("[Electron] Unable to resolve default download directory:", error);
+        return null;
+      }
     },
   );
 }
