@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cstddef>
 #include <iostream>
 #include <string>
 #include <libtorrent/load_torrent.hpp>
@@ -35,11 +37,37 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    for (const auto& file : metadata.at("files"))
+    const auto& fileStorage = params.ti->files();
+    const auto& serializedFiles = metadata.at("files");
+    if (serializedFiles.size() != fileStorage.num_files())
     {
+        std::cerr << "Serialized file count does not match libtorrent storage metadata\n";
+        return 1;
+    }
+
+    std::size_t serializedIndex = 0;
+    for (auto const fileIndex : fileStorage.file_range())
+    {
+        const auto& file = serializedFiles.at(serializedIndex++);
         if (!file.at("size").is_string())
         {
             std::cerr << "Expected file size to be a decimal string\n";
+            return 1;
+        }
+
+        if (file.at("size").get<std::string>() != std::to_string(fileStorage.file_size(fileIndex)))
+        {
+            std::cerr << "Serialized file size does not match libtorrent storage metadata\n";
+            return 1;
+        }
+
+        std::string expectedPath = fileStorage.file_path(fileIndex);
+#ifdef _WIN32
+        std::replace(expectedPath.begin(), expectedPath.end(), '\\', '/');
+#endif
+        if (file.at("path").get<std::string>() != expectedPath)
+        {
+            std::cerr << "Serialized file path does not match normalized libtorrent storage path\n";
             return 1;
         }
     }

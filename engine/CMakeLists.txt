@@ -154,6 +154,11 @@ if(BUILD_TESTING)
     )
 
     add_test(
+        NAME torrent_manager_paused_recovery_intent
+        COMMAND $<TARGET_FILE:torrent_manager_test> paused_recovery
+    )
+
+    add_test(
         NAME torrent_manager_incomplete_recovery_marker
         COMMAND $<TARGET_FILE:torrent_manager_test> incomplete
     )
@@ -163,10 +168,25 @@ if(BUILD_TESTING)
         COMMAND $<TARGET_FILE:torrent_manager_test> corrupt_resume
     )
 
+    find_program(NODE_EXECUTABLE NAMES node)
+    if(NODE_EXECUTABLE)
+        add_test(
+            NAME torrent_metadata_multifile_path_normalization
+            COMMAND ${NODE_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/multifile_metadata_test.cjs
+                $<TARGET_FILE:metadata_test>
+        )
+        set_tests_properties(
+            torrent_metadata_multifile_path_normalization
+            PROPERTIES TIMEOUT 20
+        )
+    endif()
+
     set_tests_properties(
         libtorrent_smoke
         torrent_manager_clean_shutdown
         torrent_manager_recovery_verification
+        torrent_manager_paused_recovery_intent
         torrent_manager_incomplete_recovery_marker
         torrent_manager_corrupt_resume_recovery
         PROPERTIES TIMEOUT 30

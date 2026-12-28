@@ -31,6 +31,32 @@ test('deletes only manifest files in nested folders and leaves unrelated files i
   assert.equal(await fs.readFile(path.join(root, 'notes.txt'), 'utf8'), 'unrelated')
 })
 
+test('accepts normalized nested manifest paths with spaces and safely deletes only those files', async t => {
+  const { root, token } = await makeOwnedRoot(t)
+  const manifestPaths = [
+    'QA Multi File Release/disc one/nested folder/alpha payload.bin',
+    'QA Multi File Release/disc two/deeply nested/beta payload with spaces.dat',
+  ]
+  const manifest = storage.serializeOwnedManifest(manifestPaths.map(filePath => ({ path: filePath })))
+  assert.deepEqual(JSON.parse(manifest), manifestPaths)
+
+  for (const [index, filePath] of manifestPaths.entries()) {
+    const fullPath = path.join(root, ...filePath.split('/'))
+    await fs.mkdir(path.dirname(fullPath), { recursive: true })
+    await fs.writeFile(fullPath, `payload ${index}`)
+  }
+  const unrelatedPath = path.join(root, 'user note.txt')
+  await fs.writeFile(unrelatedPath, 'preserve this file')
+
+  await storage.deleteOwnedTorrentFiles(root, token, manifest)
+
+  for (const filePath of manifestPaths) {
+    await assert.rejects(fs.access(path.join(root, ...filePath.split('/'))))
+  }
+  assert.equal(await fs.readFile(unrelatedPath, 'utf8'), 'preserve this file')
+  assert.equal(await fs.readFile(path.join(root, OWNER_MARKER), 'utf8'), token)
+})
+
 test('missing and partially downloaded manifest files are safe to remove', async t => {
   const { root, token } = await makeOwnedRoot(t)
   await fs.mkdir(path.join(root, 'disc-1'), { recursive: true })

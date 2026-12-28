@@ -474,6 +474,68 @@ function createFixture(dir, name, webSeedUrl = null) {
   fs.writeFileSync(path.join(dir, `${name}.torrent`), torrent);
   return { torrentPath: path.join(dir, `${name}.torrent`), payload, name, infoHash };
 }
+function createMultiFileSource() {
+  const name = 'QA Multi File Release';
+  const files = [
+    { path: ['disc one', 'nested folder', 'alpha payload.bin'], size: 73 * 1024 + 17, seed: 19 },
+    { path: ['disc two', 'deeply nested', 'beta payload with spaces.dat'], size: 91 * 1024 + 31, seed: 83 },
+    { path: ['notes folder', 'gamma notes.txt'], size: 13 * 1024 + 9, seed: 157 },
+  ].map(file => {
+    const payload = Buffer.alloc(file.size);
+    for (let i = 0; i < payload.length; i++) payload[i] = (i * 29 + file.seed) & 255;
+    return { ...file, payload };
+  });
+  return { name, files };
+}
+function createMultiFileFixture(dir, source, webSeedUrl) {
+  const pieceLength = 64 * 1024;
+  const payload = Buffer.concat(source.files.map(file => file.payload));
+  const pieces = [];
+  for (let offset = 0; offset < payload.length; offset += pieceLength) {
+    pieces.push(crypto.createHash('sha1').update(payload.subarray(offset, offset + pieceLength)).digest());
+  }
+  const info = {
+    files: source.files.map(file => ({ length: file.payload.length, path: file.path })),
+    name: source.name,
+    'piece length': pieceLength,
+    pieces: Buffer.concat(pieces),
+  };
+  const infoHash = crypto.createHash('sha1').update(bencode(info)).digest('hex');
+  const torrentPath = path.join(dir, 'qa-multifile.torrent');
+  fs.writeFileSync(torrentPath, bencode({ info, 'url-list': webSeedUrl }));
+  return { torrentPath, infoHash };
+}
+async function startLocalMultiFileWebSeed(source) {
+  const files = new Map(source.files.map(file => [file.path.join('/'), file.payload]));
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    let pathname;
+    try { pathname = decodeURIComponent(new URL(req.url || '/', 'http://127.0.0.1').pathname).replace(/^\/+/, ''); }
+    catch { res.writeHead(400); res.end('bad path'); return; }
+    const relativePath = [...files.keys()].find(filePath => pathname === filePath || pathname.endsWith(`/${filePath}`));
+    const payload = relativePath && files.get(relativePath);
+    if (!payload) { res.writeHead(404); res.end('not found'); return; }
+    requests++;
+    const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
+    if (range) {
+      const start = Number(range[1]);
+      const end = range[2] ? Math.min(Number(range[2]), payload.length - 1) : payload.length - 1;
+      if (start > end || start >= payload.length) { res.writeHead(416); res.end(); return; }
+      res.writeHead(206, {
+        'content-length': end - start + 1,
+        'content-range': `bytes ${start}-${end}/${payload.length}`,
+        'content-type': 'application/octet-stream',
+        'accept-ranges': 'bytes',
+      });
+      res.end(payload.subarray(start, end + 1));
+      return;
+    }
+    res.writeHead(200, { 'content-length': payload.length, 'content-type': 'application/octet-stream', 'accept-ranges': 'bytes' });
+    res.end(payload);
+  });
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  return { url: `http://127.0.0.1:${server.address().port}/`, get requests() { return requests; }, close: () => new Promise(resolve => server.close(resolve)) };
+}
 async function startLocalWebSeed(payload, name) {
   let requests = 0;
   const server = http.createServer((req, res) => {
@@ -560,6 +622,80 @@ async function suiteLifecycle() {
       }
       await withTimeout(webSeed.close, 3000, 'localhost web-seed close');
       return { observed: { id, desiredState: 'active', engineState: visible.engineStatus.state, totalWanted: visible.engineStatus.totalWanted, totalWantedDone: visible.engineStatus.totalWantedDone, originalSha256: hashExpected, downloadedSha256: hashObserved, webSeedRequests: webSeed.requests, duplicateStatus: duplicate.status, rapidPauseResumePairs: 3 }, assertions: ['HTTP add 201', 'actual controlled localhost download', 'downloaded payload SHA-256 exact', 'duplicate HTTP 409', 'pause then resume desired state', 'engine verified all bytes', 'engine seeding state', 'three rapid pause/resume pairs'] };
+    });
+  await expectTest('torrent.multifile-paths', 'Download and safely remove a generated nested multi-file torrent with spaces in its paths',
+    'C++ paths match libtorrent storage paths, the backend accepts the manifest, every downloaded file matches its fixture, and unrelated data survives removal', async () => {
+      const source = createMultiFileSource();
+      const webSeed = await startLocalMultiFileWebSeed(source);
+      app.cleanups.push(webSeed.close);
+      const fixture = createMultiFileFixture(app.fixture, source, webSeed.url);
+      const added = await request('/api/torrents', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ torrentPath: fixture.torrentPath, savePath: path.join(app.fixture, 'multifile-downloads') }),
+      });
+      assert(added.status === 201 && added.body.success, `Nested multi-file torrent was rejected: ${JSON.stringify(added.body)}`);
+      const torrent = added.body.data;
+      const expectedManifest = source.files.map(file => `${source.name}/${file.path.join('/')}`);
+      const observedManifest = JSON.parse(torrent.owned_files_manifest);
+      assert(JSON.stringify(observedManifest) === JSON.stringify(expectedManifest),
+        `Backend manifest paths differ from the normalized libtorrent paths: ${JSON.stringify(observedManifest)}`);
+      assert(expectedManifest.every(filePath => !filePath.includes('\\')), 'Manifest contains a Windows-native separator');
+      assert(Number(torrent.total_size) === source.files.reduce((sum, file) => sum + file.payload.length, 0),
+        'Backend torrent size differs from the generated fixture size');
+
+      const resumed = await request(`/api/torrents/${torrent.id}/resume`, { method: 'POST' });
+      assert(resumed.status === 200, 'Generated multi-file torrent did not resume');
+      const completed = await waitFor(async () => {
+        const list = await request('/api/torrents');
+        const current = list.body.data?.find(item => item.id === torrent.id && item.engineStatus);
+        return current?.engineStatus?.totalWantedDone === Number(torrent.total_size) ? current : false;
+      }, 45000, 'real engine download and verification of every nested file');
+      const savePath = torrent.save_path;
+      const observedHashes = [];
+      for (let i = 0; i < source.files.length; i++) {
+        const file = source.files[i];
+        const fullPath = path.join(savePath, source.name, ...file.path);
+        assert(fs.existsSync(fullPath), `Downloaded nested file is missing: ${expectedManifest[i]}`);
+        const expectedHash = crypto.createHash('sha256').update(file.payload).digest('hex');
+        const actualHash = crypto.createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex');
+        assert(actualHash === expectedHash, `Downloaded bytes differ for ${expectedManifest[i]}`);
+        observedHashes.push(actualHash);
+      }
+      assert(webSeed.requests > 0, 'Generated local multi-file seed served no requests');
+
+      const unrelatedPath = path.join(savePath, 'user note.txt');
+      fs.writeFileSync(unrelatedPath, 'preserve this unrelated file');
+      const deleted = await request(`/api/torrents/${torrent.id}`, {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ deleteDownloadedFiles: true }),
+      });
+      assert(deleted.status === 200, `Safe nested-file removal failed: ${JSON.stringify(deleted.body)}`);
+      for (const file of source.files) {
+        assert(!fs.existsSync(path.join(savePath, source.name, ...file.path)), `Owned nested file remained after removal: ${file.path.join('/')}`);
+      }
+      assert(fs.readFileSync(unrelatedPath, 'utf8') === 'preserve this unrelated file', 'Unrelated file contents changed during torrent removal');
+      assert(fs.existsSync(path.join(savePath, '.bitt-storage-owner')), 'Ownership marker was removed while unrelated data remained');
+      return {
+        observed: {
+          torrentId: torrent.id,
+          totalSize: Number(torrent.total_size),
+          totalWantedDone: completed.engineStatus.totalWantedDone,
+          manifestPaths: expectedManifest,
+          fileSha256: observedHashes,
+          webSeedRequests: webSeed.requests,
+          removalStatus: deleted.status,
+          unrelatedFilePreserved: true,
+        },
+        assertions: [
+          'C++ serialized paths match libtorrent storage paths and use forward slashes',
+          'backend accepted the normalized nested manifest',
+          'all nested fixture files downloaded and matched SHA-256',
+          'owned nested files removed through the API',
+          'unrelated file and its ownership marker preserved',
+        ],
+      };
     });
   const firstStopStarted = Date.now();
   const initialStop = await stopApp(app);

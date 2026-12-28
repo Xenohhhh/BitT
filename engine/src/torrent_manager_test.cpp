@@ -331,16 +331,16 @@ int main(int argc, char **argv)
         if (scenario == "clean" || scenario == "all")
             runCleanLifecycle(directory);
         if (scenario == "recovery" || scenario == "all")
-        {
             runRecoveryLifecycle(directory);
+        if (scenario == "paused_recovery" || scenario == "all")
             runPausedRecoveryIntent(directory);
-        }
         if (scenario == "incomplete" || scenario == "all")
             runIncompleteRestoration(directory);
         if (scenario == "corrupt_resume" || scenario == "all")
             runCorruptResumeRecovery(directory);
         require(scenario == "clean" || scenario == "recovery" ||
                     scenario == "incomplete" || scenario == "corrupt_resume" ||
+                    scenario == "paused_recovery" ||
                     scenario == "all",
             "Unknown lifecycle scenario");
         std::filesystem::remove_all(directory);
