@@ -92,7 +92,9 @@ function getBackendPaths() {
       "Release",
       "tcp_server.exe",
     ),
-    dataDirectory: path.join(backendDirectory, "data"),
+    dataDirectory: process.env.BITT_QA_DATA_DIR
+      ? path.resolve(process.env.BITT_QA_DATA_DIR)
+      : path.join(backendDirectory, "data"),
   };
 }
 

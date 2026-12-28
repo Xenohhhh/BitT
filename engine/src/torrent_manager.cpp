@@ -428,6 +428,9 @@ AddTorrentResult TorrentManager::addTorrent(
             std::vector<char> resumeBuffer(
                 (std::istreambuf_iterator<char>(input)),
                 std::istreambuf_iterator<char>());
+            // Windows may not allow deleting an open file. Close the stream
+            // before the invalid-data branches try to remove this checkpoint.
+            input.close();
 
             lt::error_code resumeError;
 

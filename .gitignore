@@ -282,4 +282,7 @@ desktop/runtime/
 # Staged production resources
 desktop/packaging/backend/
 desktop/packaging/frontend/
+
+# Isolated real-system QA reports, logs and generated fixtures
+/qa/artifacts/
 desktop/packaging/engine/

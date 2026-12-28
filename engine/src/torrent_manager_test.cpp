@@ -3,6 +3,7 @@
 #include <libtorrent/bencode.hpp>
 #include <libtorrent/create_torrent.hpp>
 #include <libtorrent/file_storage.hpp>
+#include <libtorrent/load_torrent.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -11,6 +12,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -230,6 +233,89 @@ namespace
         require(!std::filesystem::exists(marker),
             "Paused recovery verification did not clear its marker");
     }
+
+    void runCorruptResumeRecovery(const std::filesystem::path &directory)
+    {
+        const auto dataDirectory = directory / "corrupt-resume-data";
+        const auto resumeDirectory = dataDirectory / "resume-data";
+        const auto marker = resumeDirectory / "engine-running.marker";
+        std::filesystem::create_directories(resumeDirectory);
+        {
+            std::ofstream previousRun(marker);
+            previousRun << "running\n";
+        }
+        setDataDirectory(dataDirectory);
+
+        const auto torrentPath = makeTorrent(
+            directory / "corrupt-resume-fixture", 4 * 1024 * 1024);
+        const auto savePath = directory / "corrupt-resume-download";
+        std::filesystem::create_directories(savePath);
+        const auto sourcePath =
+            directory / "corrupt-resume-fixture" / "payload" / "payload.bin";
+        const auto downloadedPath = savePath / "payload.bin";
+        std::filesystem::copy_file(sourcePath, downloadedPath);
+
+        const auto torrent = lt::load_torrent_file(torrentPath.string());
+        std::ostringstream infoHash;
+        infoHash << torrent.ti->info_hashes().v1;
+        const auto resumePath =
+            resumeDirectory / (infoHash.str() + ".fastresume");
+        const std::string corruptBytes = "not-valid-bencoded-resume-data";
+        {
+            std::ofstream corruptResume(resumePath, std::ios::binary);
+            corruptResume.write(
+                corruptBytes.data(),
+                static_cast<std::streamsize>(corruptBytes.size()));
+            require(static_cast<bool>(corruptResume),
+                "Failed to create the corrupt resume-data fixture");
+        }
+
+        TorrentManager manager;
+        auto added = manager.addTorrent(
+            torrentPath.string(), savePath.string(), true, true);
+        const auto id = static_cast<std::uint32_t>(added.handle.id());
+        require(!std::filesystem::exists(resumePath),
+            "Corrupt resume data was not discarded after being rejected");
+
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(20);
+        nlohmann::json status;
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            status = manager.getTorrentStatus(id);
+            if (!status.at("checking").get<bool>() &&
+                status.at("totalWantedDone").get<std::uint64_t>() ==
+                    std::filesystem::file_size(sourcePath) &&
+                status.at("paused").get<bool>())
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+
+        require(!status.at("checking").get<bool>(),
+            "Piece verification did not finish after corrupt resume rejection");
+        require(status.at("totalWantedDone").get<std::uint64_t>() ==
+                    std::filesystem::file_size(sourcePath),
+            "Verified payload progress was not preserved");
+        require(status.at("paused").get<bool>(),
+            "Paused desired state was not preserved after piece verification");
+
+        std::ifstream source(sourcePath, std::ios::binary);
+        std::ifstream downloaded(downloadedPath, std::ios::binary);
+        require(source.good() && downloaded.good(),
+            "Unable to read the source and recovered payload files");
+        require(std::equal(
+                    std::istreambuf_iterator<char>(source),
+                    std::istreambuf_iterator<char>(),
+                    std::istreambuf_iterator<char>(downloaded),
+                    std::istreambuf_iterator<char>()),
+            "Recovered payload bytes differ from the original fixture");
+
+        manager.markRecoveryComplete();
+        manager.markShutdownRequested();
+        manager.shutdown();
+        require(!std::filesystem::exists(marker),
+            "Verified corrupt-resume recovery did not clear its marker");
+    }
 }
 
 int main(int argc, char **argv)
@@ -251,8 +337,11 @@ int main(int argc, char **argv)
         }
         if (scenario == "incomplete" || scenario == "all")
             runIncompleteRestoration(directory);
+        if (scenario == "corrupt_resume" || scenario == "all")
+            runCorruptResumeRecovery(directory);
         require(scenario == "clean" || scenario == "recovery" ||
-                    scenario == "incomplete" || scenario == "all",
+                    scenario == "incomplete" || scenario == "corrupt_resume" ||
+                    scenario == "all",
             "Unknown lifecycle scenario");
         std::filesystem::remove_all(directory);
         std::cout << "TorrentManager lifecycle regression passed\n";

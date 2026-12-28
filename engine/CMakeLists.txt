@@ -158,11 +158,17 @@ if(BUILD_TESTING)
         COMMAND $<TARGET_FILE:torrent_manager_test> incomplete
     )
 
+    add_test(
+        NAME torrent_manager_corrupt_resume_recovery
+        COMMAND $<TARGET_FILE:torrent_manager_test> corrupt_resume
+    )
+
     set_tests_properties(
         libtorrent_smoke
         torrent_manager_clean_shutdown
         torrent_manager_recovery_verification
         torrent_manager_incomplete_recovery_marker
+        torrent_manager_corrupt_resume_recovery
         PROPERTIES TIMEOUT 30
     )
 endif()
