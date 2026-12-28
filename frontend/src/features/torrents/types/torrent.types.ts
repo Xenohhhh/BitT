@@ -17,6 +17,17 @@ export interface EngineTorrentStatus {
   connectedSeeds: number
   totalWanted: number
   totalWantedDone: number
+  uploadMode?: boolean
+  errorFile?: number
+  error?: {
+    kind: 'storage' | 'torrent'
+    code: number
+    category: string
+    message: string
+    file: string
+    operation: number
+    diskFull: boolean
+  } | null
 }
 
 export interface Torrent {

@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import type { TorrentWithStatistics, EngineTorrentStatus } from '../types/torrent.types'
-import { getTorrentDisplayStatus } from './torrent.status'
+import {
+  getTorrentDisplayStatus,
+  getTorrentErrorMessage,
+  shouldResumeTorrent,
+} from './torrent.status'
 
 const defaultEngineStatus: EngineTorrentStatus = {
   torrentId: 1,
@@ -53,6 +57,51 @@ describe('getTorrentDisplayStatus', () => {
       label: 'Paused',
       className: 'status-paused',
     })
+  })
+
+  it('shows a captured disk-full error even if libtorrent is in upload mode', () => {
+    const status = {
+      ...defaultEngineStatus,
+      uploadMode: true,
+      error: {
+        kind: 'storage' as const,
+        code: 28,
+        category: 'generic',
+        message: 'No space left on device',
+        file: 'Q:\\Downloads\\payload.bin',
+        operation: 5,
+        diskFull: true,
+      },
+    }
+    expect(getTorrentDisplayStatus(torrent(status))).toEqual({
+      label: 'Disk full',
+      className: 'status-error',
+    })
+    expect(getTorrentErrorMessage(torrent(status))).toBe(
+      'No space left on device (Q:\\Downloads\\payload.bin)',
+    )
+  })
+
+  it('does not treat upload mode alone as a storage failure', () => {
+    const active = torrent({
+      ...defaultEngineStatus,
+      uploadMode: true,
+      error: null,
+    })
+    expect(getTorrentDisplayStatus(active).label).toBe('Downloading')
+    expect(shouldResumeTorrent(active)).toBe(false)
+  })
+
+  it('offers explicit resume when an active torrent has a storage error', () => {
+    const failed = torrent({
+      ...defaultEngineStatus,
+      error: {
+        kind: 'storage', code: 28, category: 'generic',
+        message: 'No space left on device', file: '', operation: 5,
+        diskFull: true,
+      },
+    })
+    expect(shouldResumeTorrent(failed)).toBe(true)
   })
 
   it.each([

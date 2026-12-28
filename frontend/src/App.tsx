@@ -23,6 +23,8 @@ import type {
 
 import {
   getTorrentDisplayStatus,
+  getTorrentErrorMessage,
+  shouldResumeTorrent,
 } from './features/torrents/utils/torrent.status'
 
 import { useTorrentEvents } from './features/torrents/hooks/useTorrentEvents'
@@ -594,10 +596,10 @@ function App() {
     try {
       setBusyId(torrent.id)
 
-      if (torrent.desired_state === 'active') {
-        await pauseTorrent(torrent.id)
-      } else {
+      if (shouldResumeTorrent(torrent)) {
         await resumeTorrent(torrent.id)
+      } else {
+        await pauseTorrent(torrent.id)
       }
 
       await loadTorrents()
@@ -841,12 +843,19 @@ function App() {
                       </td>
 
                       <td>
-                        <span
-                          className={`status-pill ${getTorrentDisplayStatus(torrent).className}`}
-                        >
-                          <span className="status-dot" />
-                          {getTorrentDisplayStatus(torrent).label}
-                        </span>
+                        <div className="torrent-status-cell">
+                          <span
+                            className={`status-pill ${getTorrentDisplayStatus(torrent).className}`}
+                          >
+                            <span className="status-dot" />
+                            {getTorrentDisplayStatus(torrent).label}
+                          </span>
+                          {getTorrentErrorMessage(torrent) && (
+                            <small className="torrent-error-message">
+                              {getTorrentErrorMessage(torrent)}
+                            </small>
+                          )}
+                        </div>
                       </td>
 
                       <td>
@@ -908,16 +917,12 @@ function App() {
                         <div className="row-actions">
                           <button
                             disabled={busyId === torrent.id}
-                            title={
-                              torrent.desired_state === 'active'
-                                ? 'Pause'
-                                : 'Resume'
-                            }
+                            title={shouldResumeTorrent(torrent) ? 'Resume' : 'Pause'}
                             onClick={() => void handleToggle(torrent)}
                           >
                             {busyId === torrent.id
                               ? '…'
-                              : torrent.desired_state === 'active'
+                              : !shouldResumeTorrent(torrent)
                                 ? 'Ⅱ'
                                 : '▶'}
                           </button>
@@ -1282,6 +1287,13 @@ function App() {
                 {getTorrentDisplayStatus(liveSelectedTorrent).label}
               </span>
             </div>
+
+            {getTorrentErrorMessage(liveSelectedTorrent) && (
+              <div className="detail-row torrent-error-detail">
+                <span>Torrent error</span>
+                <span>{getTorrentErrorMessage(liveSelectedTorrent)}</span>
+              </div>
+            )}
 
             <div className="detail-row">
               <span>Progress</span>
