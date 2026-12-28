@@ -168,6 +168,11 @@ if(BUILD_TESTING)
         COMMAND $<TARGET_FILE:torrent_manager_test> corrupt_resume
     )
 
+    add_test(
+        NAME torrent_manager_storage_error_recovery
+        COMMAND $<TARGET_FILE:torrent_manager_test> storage_error
+    )
+
     find_program(NODE_EXECUTABLE NAMES node)
     if(NODE_EXECUTABLE)
         add_test(
@@ -189,6 +194,7 @@ if(BUILD_TESTING)
         torrent_manager_paused_recovery_intent
         torrent_manager_incomplete_recovery_marker
         torrent_manager_corrupt_resume_recovery
+        torrent_manager_storage_error_recovery
         PROPERTIES TIMEOUT 30
     )
 endif()

@@ -19,6 +19,23 @@
 #include <thread>
 #include <vector>
 
+struct TorrentManagerRegressionAccess
+{
+    static void recordDiskFull(TorrentManager &manager, std::uint32_t id)
+    {
+        std::lock_guard<std::mutex> lock(manager.managerMutex_);
+        TorrentManager::TorrentError error;
+        error.kind = "storage";
+        error.code = 28;
+        error.category = "generic";
+        error.message = "No space left on device";
+        error.file = "payload.bin";
+        error.operation = 5;
+        error.diskFull = true;
+        manager.torrentErrors_[id] = std::move(error);
+    }
+};
+
 namespace
 {
     void require(bool condition, const std::string &message)
@@ -316,6 +333,84 @@ namespace
         require(!std::filesystem::exists(marker),
             "Verified corrupt-resume recovery did not clear its marker");
     }
+
+    void runStorageErrorRecovery(const std::filesystem::path &directory)
+    {
+        setDataDirectory(directory / "storage-error-data");
+        const auto fixture = directory / "storage-error-fixture";
+        const auto torrentPath = makeTorrent(fixture, 2 * 1024 * 1024);
+        const auto savePath = directory / "storage-error-download";
+        std::filesystem::create_directories(savePath);
+        std::filesystem::copy_file(
+            fixture / "payload" / "payload.bin", savePath / "payload.bin");
+
+        TorrentManager manager;
+        auto added = manager.addTorrent(
+            torrentPath.string(), savePath.string(), false, false);
+        const auto id = static_cast<std::uint32_t>(added.handle.id());
+        const auto otherTorrentPath = makeTorrent(
+            directory / "unrelated-fixture", 1 * 1024 * 1024);
+        const auto otherSavePath = directory / "unrelated-download";
+        std::filesystem::create_directories(otherSavePath);
+        auto other = manager.addTorrent(
+            otherTorrentPath.string(), otherSavePath.string(), false, false);
+        const auto otherId = static_cast<std::uint32_t>(other.handle.id());
+
+        // The test injects the same normalized record the single alert
+        // consumer stores. This avoids filling a real volume or relying on
+        // peer traffic to trigger a write failure.
+        added.handle.set_flags(lt::torrent_flags::upload_mode);
+        const auto uploadModeDeadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < uploadModeDeadline &&
+               !manager.getTorrentStatus(id).at("uploadMode").get<bool>())
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        require(manager.getTorrentStatus(id).at("uploadMode").get<bool>(),
+            "Unable to establish the isolated upload-mode test state");
+        other.handle.set_flags(lt::torrent_flags::upload_mode);
+        const auto otherUploadModeDeadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < otherUploadModeDeadline &&
+               !manager.getTorrentStatus(otherId).at("uploadMode").get<bool>())
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        require(manager.getTorrentStatus(otherId).at("uploadMode").get<bool>(),
+            "Unable to establish unrelated upload-mode test state");
+        require(manager.getTorrentStatus(otherId).at("error").is_null(),
+            "Upload mode alone was incorrectly classified as a storage error");
+
+        TorrentManagerRegressionAccess::recordDiskFull(manager, id);
+        auto status = manager.getTorrentStatus(id);
+        require(!status.at("error").is_null(),
+            "Storage failure was not exposed in torrent statistics");
+        require(status.at("error").at("kind") == "storage",
+            "File I/O failure was not classified as a storage error");
+        require(status.at("error").at("diskFull").get<bool>(),
+            "No-space error was not identified as disk full");
+        require(status.at("error").at("message").get<std::string>().size() > 0,
+            "Storage error did not include a diagnostic message");
+        require(manager.getTorrentStatus(otherId).at("error").is_null(),
+            "Storage error leaked to an unrelated torrent");
+
+        // Exercise the same explicit resume path the UI uses after the user
+        // frees storage. The synthetic upload-mode/error state is isolated to
+        // this handle and must not affect any other torrent.
+        manager.resumeTorrent(id);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        status = manager.getTorrentStatus(id);
+        require(status.at("error").is_null(),
+            "Explicit resume did not clear the recovered storage error");
+        require(!status.at("uploadMode").get<bool>(),
+            "Explicit resume did not leave upload mode after storage recovery");
+        const auto otherStatus = manager.getTorrentStatus(otherId);
+        require(otherStatus.at("uploadMode").get<bool>() &&
+                    otherStatus.at("error").is_null(),
+            "Resuming one torrent changed the unrelated torrent's state");
+
+        manager.markRecoveryComplete();
+        manager.markShutdownRequested();
+        manager.shutdown();
+    }
 }
 
 int main(int argc, char **argv)
@@ -338,9 +433,12 @@ int main(int argc, char **argv)
             runIncompleteRestoration(directory);
         if (scenario == "corrupt_resume" || scenario == "all")
             runCorruptResumeRecovery(directory);
+        if (scenario == "storage_error" || scenario == "all")
+            runStorageErrorRecovery(directory);
         require(scenario == "clean" || scenario == "recovery" ||
                     scenario == "incomplete" || scenario == "corrupt_resume" ||
                     scenario == "paused_recovery" ||
+                    scenario == "storage_error" ||
                     scenario == "all",
             "Unknown lifecycle scenario");
         std::filesystem::remove_all(directory);

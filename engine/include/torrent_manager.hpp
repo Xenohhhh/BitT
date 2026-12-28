@@ -49,6 +49,20 @@ public:
     void shutdown();
 
 private:
+    friend struct TorrentManagerRegressionAccess;
+
+    struct TorrentError
+    {
+        std::string kind;
+        int code = 0;
+        std::string category;
+        std::string message;
+        std::string file;
+        int operation = -1;
+        bool diskFull = false;
+        bool uploadModeObserved = false;
+    };
+
     lt::torrent_handle findTorrent(std::uint32_t torrentId) const;
     void persistResumeData(const lt::torrent_handle &handle);
     void persistResumeData(
@@ -82,6 +96,9 @@ private:
 
     // Engine ID -> all info-hash keys belonging to that torrent.
     std::unordered_map<std::uint32_t, std::vector<std::string>> torrentHashKeys_;
+    // Last storage/torrent error alert for each live handle. Entries are
+    // cleared after an explicit resume or when libtorrent leaves upload mode.
+    std::unordered_map<std::uint32_t, TorrentError> torrentErrors_;
     // Ownership: every TorrentManager public operation and every maintenance
     // pass holds managerMutex_. Private helpers below require that lock.
     // This also makes the maintenance thread the sole alert consumer except

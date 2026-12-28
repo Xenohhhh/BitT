@@ -27,9 +27,15 @@
 #include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/torrent_status.hpp>
 #include <libtorrent/write_resume_data.hpp>
+#include <boost/system/error_code.hpp>
 
 namespace
 {
+    bool isDiskFull(const lt::error_code &error)
+    {
+        return error == boost::system::errc::no_space_on_device;
+    }
+
     std::filesystem::path getResumeDataDirectory()
     {
         const char *configuredDirectory = std::getenv("BITT_DATA_DIR");
@@ -164,7 +170,10 @@ TorrentManager::TorrentManager()
         lt::settings_pack::alert_mask,
         settings.get_int(lt::settings_pack::alert_mask) |
             static_cast<int>(
-                static_cast<std::uint32_t>(lt::alert_category::status)));
+                static_cast<std::uint32_t>(
+                    lt::alert_category::status |
+                    lt::alert_category::error |
+                    lt::alert_category::storage)));
 
     session_.apply_settings(settings);
 
@@ -625,12 +634,57 @@ nlohmann::json TorrentManager::getTorrentStatus(
         (status.flags & lt::torrent_flags::paused) !=
         lt::torrent_flags_t{};
 
+    const bool uploadMode =
+        (status.flags & lt::torrent_flags::upload_mode) !=
+        lt::torrent_flags_t{};
+
+    auto error = torrentErrors_.find(torrentId);
+    if (error != torrentErrors_.end() && uploadMode)
+        error->second.uploadModeObserved = true;
+    if (error != torrentErrors_.end() &&
+        error->second.uploadModeObserved && !uploadMode && !status.errc)
+    {
+        // Libtorrent periodically leaves upload mode after a storage failure
+        // when the underlying condition has cleared. Do not keep showing a
+        // recovered error after that state transition.
+        torrentErrors_.erase(error);
+        error = torrentErrors_.end();
+    }
+
+    nlohmann::json errorStatus = nullptr;
+    if (error != torrentErrors_.end())
+    {
+        const auto &current = error->second;
+        errorStatus = {
+            {"kind", current.kind},
+            {"code", current.code},
+            {"category", current.category},
+            {"message", current.message},
+            {"file", current.file},
+            {"operation", current.operation},
+            {"diskFull", current.diskFull}};
+    }
+    else if (status.errc)
+    {
+        errorStatus = {
+            {"kind", "torrent"},
+            {"code", status.errc.value()},
+            {"category", status.errc.category().name()},
+            {"message", status.errc.message()},
+            {"file", ""},
+            {"operation", -1},
+            {"diskFull", isDiskFull(status.errc)}};
+    }
+
     // Return live torrent statistics.
     return {
         {"torrentId", torrentId},
         {"name", status.name},
         {"state", state},
         {"paused", paused},
+        {"uploadMode", uploadMode},
+        {"errorFile", static_cast<int>(status.error_file)},
+        {"error", errorStatus},
         {"checking",
          status.state == lt::torrent_status::checking_files ||
              status.state == lt::torrent_status::checking_resume_data},
@@ -684,7 +738,17 @@ void TorrentManager::resumeTorrent(std::uint32_t torrentId)
         return;
     }
 
+    const auto currentError = torrentErrors_.find(torrentId);
+    if (currentError != torrentErrors_.end() &&
+        currentError->second.kind == "storage")
+    {
+        // A disk-full write error places libtorrent in upload mode without
+        // necessarily setting status.errc. Leave that mode only on an
+        // explicit user resume, after storage is expected to be available.
+        handle.unset_flags(lt::torrent_flags::upload_mode);
+    }
     handle.resume();
+    torrentErrors_.erase(torrentId);
 }
 
 void TorrentManager::writeResumeData(
@@ -804,6 +868,79 @@ void TorrentManager::processResumeDataAlerts()
 
     for (auto *alert : alerts)
     {
+        if (auto *fileError = lt::alert_cast<lt::file_error_alert>(alert))
+        {
+            for (const auto &entry : torrents_)
+            {
+                if (entry.second != fileError->handle)
+                    continue;
+
+                TorrentError error;
+                error.kind = "storage";
+                error.code = fileError->error.value();
+                error.category = fileError->error.category().name();
+                error.message = fileError->error.message();
+                error.file = fileError->filename() ? fileError->filename() : "";
+                error.operation = static_cast<int>(fileError->op);
+                error.diskFull = isDiskFull(fileError->error);
+
+                auto previous = torrentErrors_.find(entry.first);
+                const bool changed = previous == torrentErrors_.end() ||
+                    previous->second.kind != error.kind ||
+                    previous->second.code != error.code ||
+                    previous->second.category != error.category ||
+                    previous->second.file != error.file ||
+                    previous->second.operation != error.operation;
+                torrentErrors_[entry.first] = std::move(error);
+                if (changed)
+                {
+                    const auto &stored = torrentErrors_.at(entry.first);
+                    std::cerr << "[Storage] Torrent " << entry.first
+                              << " storage error (" << stored.category << ':'
+                              << stored.code << "): " << stored.message;
+                    if (!stored.file.empty())
+                        std::cerr << " [" << stored.file << ']';
+                    std::cerr << '\n';
+                }
+                break;
+            }
+            continue;
+        }
+
+        if (auto *torrentError = lt::alert_cast<lt::torrent_error_alert>(alert))
+        {
+            for (const auto &entry : torrents_)
+            {
+                if (entry.second != torrentError->handle)
+                    continue;
+
+                TorrentError error;
+                error.kind = "torrent";
+                error.code = torrentError->error.value();
+                error.category = torrentError->error.category().name();
+                error.message = torrentError->error.message();
+                error.file = torrentError->filename() ? torrentError->filename() : "";
+                error.diskFull = isDiskFull(torrentError->error);
+
+                auto previous = torrentErrors_.find(entry.first);
+                const bool changed = previous == torrentErrors_.end() ||
+                    previous->second.kind != error.kind ||
+                    previous->second.code != error.code ||
+                    previous->second.category != error.category ||
+                    previous->second.file != error.file;
+                torrentErrors_[entry.first] = std::move(error);
+                if (changed)
+                {
+                    const auto &stored = torrentErrors_.at(entry.first);
+                    std::cerr << "[Torrent] Torrent " << entry.first
+                              << " error (" << stored.category << ':'
+                              << stored.code << "): " << stored.message << '\n';
+                }
+                break;
+            }
+            continue;
+        }
+
         // Detect completion of torrent piece verification.
         if (auto *checked =
                 lt::alert_cast<lt::torrent_checked_alert>(alert))
@@ -980,6 +1117,7 @@ void TorrentManager::removeTorrent(std::uint32_t torrentId)
     session_.remove_torrent(it->second);
     pendingResumeRequests_.erase(torrentId);
     resumeSaveErrors_.erase(torrentId);
+    torrentErrors_.erase(torrentId);
     pendingRecoveryChecks_.erase(torrentId);
     recoveryCheckRequested_.erase(torrentId);
     recoveryDesiredPaused_.erase(torrentId);
