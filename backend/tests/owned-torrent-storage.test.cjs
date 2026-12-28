@@ -19,6 +19,96 @@ async function makeOwnedRoot(t) {
   return { parent, root, token }
 }
 
+test('creates owned storage under an existing ordinary directory', async t => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'bitt-existing-parent-'))
+  t.after(() => fs.rm(parent, { recursive: true, force: true }))
+
+  const owned = await storage.createOwnedTorrentStorage(parent, '[]')
+  assert.equal(path.dirname(owned.savePath), await fs.realpath(parent))
+  assert.equal(await fs.readFile(path.join(owned.savePath, OWNER_MARKER), 'utf8'), owned.ownerToken)
+})
+
+test('does not mkdir an existing Windows drive root', async t => {
+  if (process.platform !== 'win32') {
+    t.skip('Windows drive-root path semantics required')
+    return
+  }
+
+  const driveRoot = path.resolve('Q:\\')
+  const originalStat = fs.stat
+  const originalRealpath = fs.realpath
+  const originalMkdir = fs.mkdir
+  const originalWriteFile = fs.writeFile
+  const mkdirCalls = []
+
+  fs.stat = async target => {
+    assert.equal(path.resolve(target), driveRoot)
+    return { isDirectory: () => true }
+  }
+  fs.realpath = async target => path.resolve(target)
+  fs.mkdir = async (target, options) => {
+    mkdirCalls.push({ target: path.resolve(target), options })
+  }
+  fs.writeFile = async () => undefined
+
+  try {
+    const owned = await storage.createOwnedTorrentStorage(driveRoot, '[]')
+    assert.equal(mkdirCalls.length, 1)
+    assert.equal(mkdirCalls[0].target, owned.savePath)
+    assert.notEqual(mkdirCalls[0].target, driveRoot)
+    assert.equal(path.dirname(owned.savePath), driveRoot)
+  } finally {
+    fs.stat = originalStat
+    fs.realpath = originalRealpath
+    fs.mkdir = originalMkdir
+    fs.writeFile = originalWriteFile
+  }
+})
+
+test('creates missing nested destination directories recursively', async t => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'bitt-missing-parent-'))
+  t.after(() => fs.rm(parent, { recursive: true, force: true }))
+  const destination = path.join(parent, 'Downloads', 'nested')
+
+  const owned = await storage.createOwnedTorrentStorage(destination, '[]')
+  assert.equal(path.dirname(owned.savePath), await fs.realpath(destination))
+  assert.equal(await fs.readFile(path.join(owned.savePath, OWNER_MARKER), 'utf8'), owned.ownerToken)
+})
+
+test('rejects an existing regular file as the destination', async t => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'bitt-file-parent-'))
+  t.after(() => fs.rm(parent, { recursive: true, force: true }))
+  const destination = path.join(parent, 'not-a-directory')
+  await fs.writeFile(destination, 'preserve')
+
+  await assert.rejects(
+    storage.createOwnedTorrentStorage(destination, '[]'),
+    /destination is not a directory/,
+  )
+  assert.equal(await fs.readFile(destination, 'utf8'), 'preserve')
+  assert.deepEqual(await fs.readdir(parent), ['not-a-directory'])
+})
+
+test('propagates parent stat permission errors without attempting mkdir', async () => {
+  const originalStat = fs.stat
+  const originalMkdir = fs.mkdir
+  let mkdirCalled = false
+  const permissionError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
+  fs.stat = async () => { throw permissionError }
+  fs.mkdir = async () => { mkdirCalled = true }
+
+  try {
+    await assert.rejects(
+      storage.createOwnedTorrentStorage(path.join(os.tmpdir(), 'not-created'), '[]'),
+      error => error === permissionError,
+    )
+    assert.equal(mkdirCalled, false)
+  } finally {
+    fs.stat = originalStat
+    fs.mkdir = originalMkdir
+  }
+})
+
 test('deletes only manifest files in nested folders and leaves unrelated files intact', async t => {
   const { root, token } = await makeOwnedRoot(t)
   await fs.mkdir(path.join(root, 'release', 'nested'), { recursive: true })

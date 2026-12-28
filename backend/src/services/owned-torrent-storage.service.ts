@@ -71,7 +71,17 @@ export async function createOwnedTorrentStorage(
   manifest: string,
 ): Promise<OwnedTorrentStorage> {
   const parent = path.resolve(selectedDirectory);
-  await fs.mkdir(parent, { recursive: true });
+  try {
+    const parentStat = await fs.stat(parent);
+    if (!parentStat.isDirectory()) {
+      throw new Error("Download destination is not a directory");
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
+    await fs.mkdir(parent, { recursive: true });
+  }
   const canonicalParent = await fs.realpath(parent);
 
   const savePath = path.join(canonicalParent, `BitT-${randomUUID()}`);
