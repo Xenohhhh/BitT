@@ -54,6 +54,8 @@ engineClient.sendEngineRequest = async (method, params = {}) => {
         progress: torrent.progress, downloaded: 400, total: 1000,
         downloadRate: torrent.downloadRate, uploadRate: torrent.uploadRate,
         connectedPeers: 2, connectedSeeds: 1, totalWanted: 1000, totalWantedDone: 400,
+        uploadMode: torrent.uploadMode ?? false, errorFile: torrent.errorFile ?? -1,
+        error: torrent.error ?? null,
       }
     }
     case 'resume_torrent':
@@ -181,7 +183,7 @@ test('SSE endpoint responds with correct headers and initial empty snapshot', as
 test('SSE publishes newly added torrent with persistent UUID and engine statistics', async () => {
   const s = await subscribe()
   try {
-    const res = await api('POST', '/api/torrents', { torrentPath: 'C:/fixtures/sse.torrent', savePath: 'C:/fixtures/downloads' })
+    const res = await api('POST', '/api/torrents', { torrentPath: 'C:/fixtures/sse.torrent', savePath: temp })
     assert.equal(res.status, 201)
     persistentId = res.data.data.id
     const event = await s.waitFor(e => e.event === 'torrents' && e.data.some?.(t => t.id === persistentId))
@@ -250,6 +252,27 @@ test('SSE seeding snapshot zeros download rate while preserving upload rate', as
     assert.equal(status.downloadRate, 0)
     assert.equal(status.uploadRate, 720)
     assert.ok(Number(event.id) > 0)
+  } finally { s.close() }
+})
+
+test('SSE publishes structured storage errors for the affected torrent', async () => {
+  const s = await subscribe()
+  try {
+    const torrent = active.get(300)
+    torrent.uploadMode = true
+    torrent.error = {
+      kind: 'storage', code: 28, category: 'generic',
+      message: 'No space left on device', file: 'Q:/Downloads/payload.bin',
+      operation: 5, diskFull: true,
+    }
+    const event = await s.waitFor(e =>
+      e.event === 'torrents' &&
+      e.data.some?.(item => item.id === persistentId && item.engineStatus?.error?.diskFull),
+    )
+    const status = event.data.find(item => item.id === persistentId).engineStatus
+    assert.equal(status.error.kind, 'storage')
+    assert.equal(status.error.message, 'No space left on device')
+    assert.equal(status.uploadMode, true)
   } finally { s.close() }
 })
 

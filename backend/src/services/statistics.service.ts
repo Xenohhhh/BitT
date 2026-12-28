@@ -23,6 +23,17 @@ export interface EngineTorrentStatus {
   connectedSeeds: number;
   totalWanted: number;
   totalWantedDone: number;
+  uploadMode?: boolean;
+  errorFile?: number;
+  error?: {
+    kind: "storage" | "torrent";
+    code: number;
+    category: string;
+    message: string;
+    file: string;
+    operation: number;
+    diskFull: boolean;
+  } | null;
 }
 
 export interface TorrentWithStatistics extends TorrentRecord {
@@ -74,6 +85,28 @@ export function normalizeEngineTorrentStatus(
     throw new Error("Invalid engine statistics metadata");
   }
 
+  if (data.uploadMode !== undefined && typeof data.uploadMode !== "boolean") {
+    throw new Error("Invalid engine statistics upload mode");
+  }
+  if (data.errorFile !== undefined &&
+      (typeof data.errorFile !== "number" || !Number.isInteger(data.errorFile))) {
+    throw new Error("Invalid engine statistics error file");
+  }
+  if (data.error !== undefined && data.error !== null) {
+    const error = data.error as Record<string, unknown>;
+    if (
+      (error.kind !== "storage" && error.kind !== "torrent") ||
+      typeof error.code !== "number" || !Number.isInteger(error.code) ||
+      typeof error.category !== "string" ||
+      typeof error.message !== "string" ||
+      typeof error.file !== "string" ||
+      typeof error.operation !== "number" || !Number.isInteger(error.operation) ||
+      typeof error.diskFull !== "boolean"
+    ) {
+      throw new Error("Invalid engine statistics error");
+    }
+  }
+
   if (
     (data.progress as number) < 0 ||
     (data.progress as number) > 1 ||
@@ -84,7 +117,10 @@ export function normalizeEngineTorrentStatus(
     throw new Error("Engine statistics contain invalid values");
   }
 
-  const status = data as unknown as EngineTorrentStatus;
+  const status = {
+    ...(data as unknown as EngineTorrentStatus),
+    error: (data.error as EngineTorrentStatus["error"]) ?? null,
+  };
   const state = status.state.trim().toLowerCase();
 
   // The engine's paused flag is the observed pause acknowledgement. Desired

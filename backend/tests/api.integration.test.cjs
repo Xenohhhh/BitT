@@ -71,6 +71,8 @@ engineClient.sendEngineRequest = async (method, params = {}) => {
         progress: status.progress, downloaded: 256, total: statusTotal,
         downloadRate: status.downloadRate, uploadRate: status.uploadRate,
         connectedPeers: 2, connectedSeeds: 1, totalWanted: 1024, totalWantedDone: 256,
+        uploadMode: status.uploadMode ?? false, errorFile: status.errorFile ?? -1,
+        error: status.error ?? null,
       }
     }
     case 'pause_torrent':
@@ -183,6 +185,24 @@ test('GET list includes engine statistics without changing UUID', async () => {
   assert.equal(response.data.data[0].engineStatus.progress, 0)
   assert.equal(response.data.data[0].total_size, '9007199254740993')
   assert.equal(typeof response.data.version, 'number')
+})
+
+test('GET list preserves structured disk-full errors from the engine', async () => {
+  const status = engineTorrents.get(engineId)
+  status.uploadMode = true
+  status.error = {
+    kind: 'storage', code: 28, category: 'generic',
+    message: 'No space left on device', file: 'Q:/Downloads/payload.bin',
+    operation: 5, diskFull: true,
+  }
+  const response = await request('GET', '/api/torrents')
+  const engineStatus = response.data.data[0].engineStatus
+  assert.equal(engineStatus.uploadMode, true)
+  assert.equal(engineStatus.error.diskFull, true)
+  assert.equal(engineStatus.error.message, 'No space left on device')
+  assert.equal(engineStatus.error.file, 'Q:/Downloads/payload.bin')
+  status.error = null
+  status.uploadMode = false
 })
 
 test('checking transition reports no download progress until file checking completes', async () => {
