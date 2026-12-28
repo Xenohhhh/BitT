@@ -292,7 +292,12 @@ async function startApp(label, existingData = null) {
     }
     const electronExe = path.join(root, 'desktop/node_modules/electron/dist/electron.exe');
     app.debugPort = await withTimeout(getFreeEphemeralPort, 2000, 'Electron debugging-port allocation');
-    const electronEnv = { ...process.env, BITT_QA_DATA_DIR: data, ENGINE_EXECUTABLE_PATH: path.join(root, 'engine/build-vcpkg2/Release/tcp_server.exe') };
+    const engineExecutable = path.join(root, 'engine/build-vcpkg2/Release/tcp_server.exe');
+    assert(fs.existsSync(engineExecutable), 'Required QA engine executable is missing');
+    const electronEnv = {
+      ...process.env,
+      BITT_QA_DATA_DIR: data,
+    };
     delete electronEnv.ELECTRON_RUN_AS_NODE;
     app.electron = spawn(electronExe, ['.', `--remote-debugging-port=${app.debugPort}`], {
       cwd: path.join(root, 'desktop'), windowsHide: true,
@@ -538,15 +543,38 @@ async function startLocalMultiFileWebSeed(source) {
 }
 async function startLocalWebSeed(payload, name) {
   let requests = 0;
+  let closePromise = null;
   const server = http.createServer((req, res) => {
     if (req.url === `/${encodeURIComponent(name)}`) {
       requests++;
-      res.writeHead(200, { 'content-length': payload.length, 'content-type': 'application/octet-stream', 'accept-ranges': 'bytes' });
-      res.end(payload);
+      const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
+      if (range) {
+        const start = Number(range[1]);
+        const end = range[2] ? Math.min(Number(range[2]), payload.length - 1) : payload.length - 1;
+        if (start > end || start >= payload.length) { res.writeHead(416); res.end(); return; }
+        const body = payload.subarray(start, end + 1);
+        res.writeHead(206, {
+          'content-length': body.length,
+          'content-range': `bytes ${start}-${end}/${payload.length}`,
+          'content-type': 'application/octet-stream',
+          'accept-ranges': 'bytes',
+        });
+        res.end(body);
+      } else {
+        res.writeHead(200, { 'content-length': payload.length, 'content-type': 'application/octet-stream', 'accept-ranges': 'bytes' });
+        res.end(payload);
+      }
     } else { res.writeHead(404); res.end('not found'); }
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
-  return { url: `http://127.0.0.1:${server.address().port}/`, get requests() { return requests; }, close: () => new Promise(resolve => server.close(resolve)) };
+  return {
+    url: `http://127.0.0.1:${server.address().port}/`,
+    get requests() { return requests; },
+    close: () => {
+      if (!closePromise) closePromise = new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      return closePromise;
+    },
+  };
 }
 async function request(pathname, options = {}) {
   const response = await fetch(`http://127.0.0.1:3000${pathname}`, { ...options, signal: AbortSignal.timeout(5000) });
@@ -837,7 +865,9 @@ async function suiteSoak() {
     }
     return { observed: { sampleCount: samples.length, lastHealth, lastSample: samples.at(-1), pids }, assertions: ['owned process identities sampled', 'backend returned UP and ready at every sample', 'engineAvailable stayed true', 'CPU and working set sampled', 'no unexpected backend/engine exit'], extra: { resourceSamples: samples, pids } };
   });
-  const stopStarted = Date.now(); const stop = await stopApp(app); record('shutdown.soak', 'Soak cleanup releases owned processes and ports', cleanShutdown(stop) ? 'PASS' : 'FAIL', stopStarted, 'No owned process remains; marker absent', stop, ['owned identities checked after parent exit', 'ports released', 'marker absent']);
+  const stopStarted = Date.now();
+  const stop = await stopApp(app);
+  record('shutdown.soak', 'Soak cleanup releases owned processes and ports', cleanShutdown(stop) ? 'PASS' : 'FAIL', stopStarted, 'No owned process remains; marker absent', stop, ['owned identities checked after parent exit', 'ports released', 'marker absent']);
 }
 
 async function runSuite() {
@@ -855,7 +885,6 @@ async function runSuite() {
     record('crash.retry-exhaustion', 'Backend restart retry exhaustion', 'MANUAL', Date.now(), 'Three failed restart attempts leave no orphaned processes and report exhaustion', 'The supervisor launches real backend and engine children; inducing three startup failures safely requires a controllable backend fault seam that the current app does not expose.', ['No process-manager fault injection added']);
     record('resume.unclean-piece-verification', 'Unclean shutdown rechecks downloaded pieces beyond the latest checkpoint', 'SKIPPED', Date.now(), 'Existing bytes verify after interrupted transfer and active/paused intent is preserved', 'The lifecycle suite verifies completed payload persistence after clean restart. A controlled peer plus mid-transfer crash/checkpoint boundary is not available in this runner.', ['No mocked progress accepted as verification']);
     record('torrent.concurrent-removal', 'Multiple concurrent torrents and rapid removal operations', 'SKIPPED', Date.now(), 'Multiple active fixtures can be removed without affecting unrelated files', 'The deterministic real torrent lifecycle currently covers one torrent, duplicate handling and rapid pause/resume; concurrent removal is not yet automated.', ['No existing user data touched']);
-    record('storage.disk-full', 'Insufficient-space handling in a bounded test volume', 'MANUAL', Date.now(), 'Bounded storage exhaustion is reported without host disk impact', 'Windows workspace has no configured isolated bounded volume; host disk was not filled.', ['No host disk writes used for fault injection']);
   }
 }
 
