@@ -19,7 +19,8 @@ process.chdir(testRoot)
 const engineClient = require(path.join(backendRoot, 'dist/engine/engine.client.js'))
 const calls = []
 engineClient.markEngineInitialized = () => {}
-engineClient.isEngineInitialized = () => true
+let engineInitialized = true
+engineClient.isEngineInitialized = () => engineInitialized
 engineClient.isEngineAvailable = () => true
 let nextEngineId = 100
 let failStatus = false
@@ -62,7 +63,11 @@ engineClient.sendEngineRequest = async (method, params = {}) => {
       return { success: true, torrentId, name: 'Test ISO', added: true, alreadyExists: false }
     }
     case 'get_torrent_status': {
-      if (failStatus) throw new Error('Simulated engine failure')
+      if (failStatus) {
+        throw new Error(
+          typeof failStatus === 'string' ? failStatus : 'Simulated engine failure',
+        )
+      }
       const status = engineTorrents.get(params.torrentId)
       if (!status) throw new Error('Unknown engine ID')
       return {
@@ -96,6 +101,7 @@ engineClient.sendEngineRequest = async (method, params = {}) => {
 
 const app = require(path.join(backendRoot, 'dist/app.js')).default
 const { db, closeDatabase } = require(path.join(backendRoot, 'dist/database/connection.js'))
+const torrentRepository = require(path.join(backendRoot, 'dist/repositories/torrent.repository.js'))
 const server = app.listen(0, '127.0.0.1')
 let baseUrl
 
@@ -368,6 +374,71 @@ test('GET list preserves persistent record if engine statistics fail', async () 
     assert.equal(response.data.data[0].engineStatus, null)
   } finally {
     failStatus = false
+  }
+})
+
+test('statistics return null without repeated logs during expected engine unavailability', async () => {
+  const originalError = console.error
+  const originalFindAll = torrentRepository.findAll
+  const records = originalFindAll()
+  assert.equal(records.length, 1)
+  torrentRepository.findAll = () => [
+    ...records,
+    { ...records[0], id: `${records[0].id}-second-torrent` },
+  ]
+  const errors = []
+  console.error = (...args) => errors.push(args)
+  engineInitialized = false
+
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const response = await request('GET', '/api/torrents')
+      assert.equal(response.status, 200)
+      assert.equal(response.data.data.length, 2)
+      assert.ok(response.data.data.every(torrent => torrent.engineStatus === null))
+    }
+
+    assert.equal(errors.length, 0)
+  } finally {
+    engineInitialized = true
+    console.error = originalError
+    torrentRepository.findAll = originalFindAll
+  }
+})
+
+test('engine disconnect between readiness check and status request stays unavailable without stack logging', async () => {
+  const originalError = console.error
+  const errors = []
+  console.error = (...args) => errors.push(args)
+  failStatus = 'Server ended the connection'
+
+  try {
+    const response = await request('GET', '/api/torrents')
+    assert.equal(response.status, 200)
+    assert.equal(response.data.data[0].engineStatus, null)
+    assert.equal(errors.length, 0)
+  } finally {
+    failStatus = false
+    console.error = originalError
+  }
+})
+
+test('unexpected statistics errors remain observable', async () => {
+  const originalError = console.error
+  const errors = []
+  console.error = (...args) => errors.push(args)
+  failStatus = 'Unexpected statistics failure'
+
+  try {
+    const response = await request('GET', '/api/torrents')
+    assert.equal(response.status, 200)
+    assert.equal(response.data.data[0].engineStatus, null)
+    assert.equal(errors.length, 1)
+    assert.match(errors[0][0], /Failed to retrieve statistics for torrent/)
+    assert.equal(errors[0][1].message, 'Unexpected statistics failure')
+  } finally {
+    failStatus = false
+    console.error = originalError
   }
 })
 

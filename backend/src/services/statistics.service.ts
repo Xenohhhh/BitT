@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import * as torrentRepository from "../repositories/torrent.repository.js";
-import { sendEngineRequest } from "../engine/engine.client.js";
+import {
+  isEngineInitialized,
+  sendEngineRequest,
+} from "../engine/engine.client.js";
 import type { TorrentRecord } from "../repositories/torrent.repository.js";
 import { ensureTorrentTotalSize } from "./torrent-metadata.service.js";
 
@@ -44,6 +47,28 @@ export interface VersionedTorrentStatistics {
   instanceId: string;
   version: number;
   torrents: TorrentWithStatistics[];
+}
+
+function isExpectedEngineUnavailableError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+
+  if (
+    error.message === "Engine is not initialized" ||
+    error.message === "C++ engine terminated unexpectedly" ||
+    error.message === "Server ended the connection" ||
+    error.message === "Connection closed" ||
+    error.message === "Connection closed before connecting" ||
+    /^Cannot send request: socket is (DISCONNECTED|CONNECTING)$/.test(
+      error.message,
+    )
+  ) {
+    return true;
+  }
+
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ECONNRESET" || code === "EPIPE" || code === "ENOTCONN";
 }
 
 let lastStatisticsVersion = 0;
@@ -156,14 +181,16 @@ async function getTorrentStatistics(
     };
   }
 
+  if (!isEngineInitialized()) {
+    return {
+      ...currentTorrent,
+      engineStatus: null,
+    };
+  }
+
   const response = await sendEngineRequest("get_torrent_status", {
     torrentId: currentTorrent.engine_id,
   });
-
-  console.log(
-    "[Statistics Debug] Raw engine response:",
-    JSON.stringify(response, null, 2),
-  );
 
   const engineStatus = normalizeEngineTorrentStatus(response);
 
@@ -193,10 +220,12 @@ export async function getVersionedTorrentStatistics(): Promise<VersionedTorrentS
       try {
         return await getTorrentStatistics(torrent);
       } catch (error) {
-        console.error(
-          `Failed to retrieve statistics for torrent ${torrent.id}:`,
-          error,
-        );
+        if (!isExpectedEngineUnavailableError(error)) {
+          console.error(
+            `Failed to retrieve statistics for torrent ${torrent.id}:`,
+            error,
+          );
+        }
 
         const persistentTorrent =
           torrentRepository.findById(torrent.id) ?? torrent;

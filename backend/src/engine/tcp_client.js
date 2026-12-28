@@ -218,13 +218,6 @@ function handleData(chunk) {
           "IPC response received",
         );
 
-        if (pending.method === "get_torrent_status") {
-          console.log(
-            "[IPC DEBUG] Full engine response:",
-            JSON.stringify(response, null, 2),
-          );
-        }
-
         pending.resolve(response.result);
       }
 

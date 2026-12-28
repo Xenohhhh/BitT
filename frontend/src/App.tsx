@@ -34,14 +34,6 @@ import {
   createSnapshotOrderState,
 } from './features/torrents/utils/snapshot.ordering'
 
-function diagLog(event: string, details: Record<string, unknown>): void {
-  console.info('[SSE-DIAG]', {
-    ts: new Date().toISOString(),
-    event,
-    ...details,
-  })
-}
-
 const CONNECTION_ERROR_MESSAGE = 'Unable to connect to the BitT backend.'
 const RECONNECT_ERROR_MESSAGE = 'Unable to refresh torrent data after reconnecting.'
 
@@ -126,17 +118,7 @@ function App() {
 
   // Handle backend session announcements from SSE.
   const handleBackendSession = useCallback((instanceId: string) => {
-    const decision = activateBackendInstanceWithReason(snapshotOrderRef.current, instanceId)
-    diagLog('order:session', {
-      source: 'sse-session',
-      incomingInstanceId: instanceId,
-      accepted: decision.accepted,
-      reason: decision.reason ?? null,
-      transitioned: decision.transitioned,
-      previousInstanceId: decision.previousInstanceId,
-      currentInstanceId: decision.currentInstanceId,
-      retiredInstanceIds: decision.retiredInstanceIds,
-    })
+    activateBackendInstanceWithReason(snapshotOrderRef.current, instanceId)
   }, [])
 
   // Handle incoming SSE updates.
@@ -147,21 +129,6 @@ function App() {
       instanceId: string | null,
     ): boolean => {
       const decision = acceptSnapshotWithReason(snapshotOrderRef.current, { instanceId, version })
-      diagLog('order:snapshot', {
-        source: 'sse',
-        incomingInstanceId: instanceId,
-        incomingVersion: version,
-        torrentCount: updatedTorrents.length,
-        accepted: decision.accepted,
-        reason: decision.reason ?? null,
-        transitionedInstance: decision.transitionedInstance ?? false,
-        previousInstanceId: decision.previousInstanceId,
-        currentInstanceId: decision.currentInstanceId,
-        previousVersion: decision.previousVersion,
-        currentVersion: decision.currentVersion,
-        retiredInstanceIds: decision.retiredInstanceIds,
-      })
-
       if (!decision.accepted) {
         return false
       }
@@ -188,10 +155,7 @@ function App() {
     previousConnectionState.current = connectionState
 
     if (previousState !== connectionState) {
-      diagLog('state:connection', {
-        previousConnectionState: previousState,
-        connectionState,
-      })
+      console.info(`Torrent event connection: ${previousState} -> ${connectionState}`)
     }
 
     const hasReconnected =
@@ -205,19 +169,10 @@ function App() {
     let cancelled = false
 
     async function refreshAfterReconnect() {
-      diagLog('rest:reconnect-start', {
-        previousConnectionState: previousState,
-        connectionState,
-      })
-
       try {
         const snapshot = await getTorrents()
 
         if (cancelled) {
-          diagLog('rest:reconnect-cancelled', {
-            incomingInstanceId: snapshot.instanceId,
-            incomingVersion: snapshot.version,
-          })
           return
         }
 
@@ -225,21 +180,6 @@ function App() {
           instanceId: snapshot.instanceId,
           version: snapshot.version,
         })
-        diagLog('order:snapshot', {
-          source: 'rest-reconnect',
-          incomingInstanceId: snapshot.instanceId,
-          incomingVersion: snapshot.version,
-          torrentCount: snapshot.torrents.length,
-          accepted: decision.accepted,
-          reason: decision.reason ?? null,
-          transitionedInstance: decision.transitionedInstance ?? false,
-          previousInstanceId: decision.previousInstanceId,
-          currentInstanceId: decision.currentInstanceId,
-          previousVersion: decision.previousVersion,
-          currentVersion: decision.currentVersion,
-          retiredInstanceIds: decision.retiredInstanceIds,
-        })
-
         if (decision.accepted) {
           setTorrents(snapshot.torrents)
         }
@@ -247,11 +187,8 @@ function App() {
         setLoading(false)
         setError(clearTransientConnectionError)
       } catch (err) {
-        diagLog('rest:reconnect-failed', {
-          cancelled,
-          error: err instanceof Error ? err.message : String(err),
-        })
         if (!cancelled) {
+          console.error('Torrent refresh after SSE reconnect failed:', err)
           setError(previous => previous || RECONNECT_ERROR_MESSAGE)
         }
       }
@@ -317,20 +254,6 @@ function App() {
     statisticsAge === null ||
     statisticsAge > 5000
 
-  const previousStaleRef = useRef(statisticsStale)
-  useEffect(() => {
-    if (previousStaleRef.current !== statisticsStale) {
-      diagLog('state:stale', {
-        previousStale: previousStaleRef.current,
-        statisticsStale,
-        connectionState,
-        lastUpdatedAt,
-        statisticsAge,
-      })
-      previousStaleRef.current = statisticsStale
-    }
-  }, [statisticsStale, connectionState, lastUpdatedAt, statisticsAge])
-
   const connectionLabels = {
     connecting: 'Connecting',
     connected: 'Live updates connected',
@@ -357,21 +280,6 @@ function App() {
         instanceId: snapshot.instanceId,
         version: snapshot.version,
       })
-      diagLog('order:snapshot', {
-        source: 'rest-load',
-        incomingInstanceId: snapshot.instanceId,
-        incomingVersion: snapshot.version,
-        torrentCount: snapshot.torrents.length,
-        accepted: decision.accepted,
-        reason: decision.reason ?? null,
-        transitionedInstance: decision.transitionedInstance ?? false,
-        previousInstanceId: decision.previousInstanceId,
-        currentInstanceId: decision.currentInstanceId,
-        previousVersion: decision.previousVersion,
-        currentVersion: decision.currentVersion,
-        retiredInstanceIds: decision.retiredInstanceIds,
-      })
-
       if (decision.accepted) {
         setTorrents(snapshot.torrents)
       }
@@ -395,21 +303,6 @@ function App() {
             instanceId: snapshot.instanceId,
             version: snapshot.version,
           })
-          diagLog('order:snapshot', {
-            source: 'rest-initial',
-            incomingInstanceId: snapshot.instanceId,
-            incomingVersion: snapshot.version,
-            torrentCount: snapshot.torrents.length,
-            accepted: decision.accepted,
-            reason: decision.reason ?? null,
-            transitionedInstance: decision.transitionedInstance ?? false,
-            previousInstanceId: decision.previousInstanceId,
-            currentInstanceId: decision.currentInstanceId,
-            previousVersion: decision.previousVersion,
-            currentVersion: decision.currentVersion,
-            retiredInstanceIds: decision.retiredInstanceIds,
-          })
-
           if (decision.accepted) {
             setTorrents(snapshot.torrents)
           }

@@ -33,17 +33,6 @@ const RECONNECT_DELAYS_MS = [1000, 2000, 3000]
 const SSE_STALL_TIMEOUT_MS = 10_000
 const SSE_WATCHDOG_INTERVAL_MS = 1_000
 
-let nextEffectGeneration = 0
-let nextSourceGeneration = 0
-
-function diagLog(event: string, details: Record<string, unknown>): void {
-  console.info('[SSE-DIAG]', {
-    ts: new Date().toISOString(),
-    event,
-    ...details,
-  })
-}
-
 export function useTorrentEvents({
   onUpdate,
   onSession,
@@ -56,44 +45,30 @@ export function useTorrentEvents({
     useState<number | null>(null)
 
   useEffect(() => {
-    const effectId = ++nextEffectGeneration
     let disposed = false
     let activeSource: EventSource | null = null
-    let activeSourceId: number | null = null
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let reconnectAttempt = 0
-let lastAcceptedSnapshotAt = performance.now()
-    diagLog('effect:init', { effectId, url: EVENTS_URL })
+    let lastAcceptedSnapshotAt = performance.now()
 
-    function clearReconnectTimer(reason: string) {
+    function clearReconnectTimer() {
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer)
         reconnectTimer = null
-        diagLog('reconnect:timer-cancelled', { effectId, activeSourceId, reason })
       }
     }
 
-    function closeActiveSource(reason: string) {
+    function closeActiveSource() {
       if (activeSource) {
-        const closingId = activeSourceId
-        const readyState = activeSource.readyState
         activeSource.onopen = null
         activeSource.onerror = null
         activeSource.close()
         activeSource = null
-        activeSourceId = null
-        diagLog('source:closed', { effectId, sourceId: closingId, readyState, reason })
       }
     }
 
     function scheduleReconnect() {
       if (disposed || reconnectTimer !== null || activeSource !== null) {
-        diagLog('reconnect:schedule-skipped', {
-          effectId,
-          disposed,
-          hasTimer: reconnectTimer !== null,
-          hasActiveSource: activeSource !== null,
-        })
         return
       }
 
@@ -101,81 +76,41 @@ let lastAcceptedSnapshotAt = performance.now()
       const waitMs = RECONNECT_DELAYS_MS[delayIndex]
       reconnectAttempt += 1
 
-      diagLog('reconnect:scheduled', {
-        effectId,
-        mode: 'explicit-recreation',
-        attempt: reconnectAttempt,
-        waitMs,
-      })
-
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null
-        diagLog('reconnect:timer-fired', { effectId, disposed, attempt: reconnectAttempt })
         if (!disposed) {
-          connect('explicit-reconnect')
+          connect()
         }
       }, waitMs)
     }
 
-    function connect(trigger: string) {
+    function connect() {
       if (disposed) {
-        diagLog('source:connect-skipped-disposed', { effectId, trigger })
         return
       }
 
-      clearReconnectTimer('before-connect')
-      closeActiveSource('before-connect')
+      clearReconnectTimer()
+      closeActiveSource()
 
       let sessionInstanceId: string | null = null
-      const sourceId = ++nextSourceGeneration
       const source = new EventSource(EVENTS_URL)
       activeSource = source
-      activeSourceId = sourceId
       lastAcceptedSnapshotAt = performance.now()
-
-      diagLog('source:created', {
-        effectId,
-        sourceId,
-        trigger,
-        url: EVENTS_URL,
-        readyState: source.readyState,
-      })
 
       const isCurrentSource = () => !disposed && activeSource === source
 
       source.onopen = () => {
         if (!isCurrentSource()) {
-          diagLog('source:onopen-ignored', {
-            effectId,
-            sourceId,
-            disposed,
-            superseded: activeSource !== source,
-            readyState: source.readyState,
-          })
           return
         }
 
-        diagLog('source:onopen', {
-          effectId,
-          sourceId,
-          readyState: source.readyState,
-          sessionInstanceId,
-        })
-
         reconnectAttempt = 0
-        clearReconnectTimer('onopen')
+        clearReconnectTimer()
         setConnectionState('connected')
       }
 
       source.addEventListener('session', event => {
         if (!isCurrentSource()) {
-          diagLog('session:ignored', {
-            effectId,
-            sourceId,
-            disposed,
-            superseded: activeSource !== source,
-            readyState: source.readyState,
-          })
           return
         }
 
@@ -195,37 +130,16 @@ let lastAcceptedSnapshotAt = performance.now()
             throw new Error('Invalid backend instanceId in session event')
           }
 
-          const previousSessionInstanceId = sessionInstanceId
           sessionInstanceId = instanceId
-
-          diagLog('session:received', {
-            effectId,
-            sourceId,
-            previousSessionInstanceId,
-            incomingInstanceId: instanceId,
-            forwardingToApp: typeof onSession === 'function',
-          })
 
           onSession?.(instanceId)
         } catch (error) {
-          diagLog('session:parse-failed', {
-            effectId,
-            sourceId,
-            error: error instanceof Error ? error.message : String(error),
-          })
           console.error('Failed to parse torrent SSE session event:', error)
         }
       })
 
       source.addEventListener('torrents', event => {
         if (!isCurrentSource()) {
-          diagLog('torrents:ignored', {
-            effectId,
-            sourceId,
-            disposed,
-            superseded: activeSource !== source,
-            readyState: source.readyState,
-          })
           return
         }
 
@@ -235,11 +149,6 @@ let lastAcceptedSnapshotAt = performance.now()
           )
 
           if (!Array.isArray(torrents)) {
-            diagLog('torrents:early-return', {
-              effectId,
-              sourceId,
-              reason: 'payload_not_array',
-            })
             throw new Error('Invalid torrent event payload')
           }
 
@@ -250,15 +159,6 @@ let lastAcceptedSnapshotAt = performance.now()
               : NaN
 
           if (!isValidStatisticsVersion(eventVersion)) {
-            diagLog('torrents:early-return', {
-              effectId,
-              sourceId,
-              rawEventId,
-              parsedVersion: eventVersion,
-              sessionInstanceId,
-              torrentCount: torrents.length,
-              reason: 'invalid_version',
-            })
             console.warn('Ignoring torrent SSE event with invalid version:', rawEventId)
             return
           }
@@ -269,83 +169,31 @@ let lastAcceptedSnapshotAt = performance.now()
             sessionInstanceId,
           )
 
-          diagLog('torrents:received', {
-            effectId,
-            sourceId,
-            rawEventId,
-            parsedVersion: eventVersion,
-            sessionInstanceId,
-            torrentCount: torrents.length,
-            onUpdateReturned: applied,
-          })
-
           if (applied === false) {
-            diagLog('torrents:early-return', {
-              effectId,
-              sourceId,
-              rawEventId,
-              parsedVersion: eventVersion,
-              sessionInstanceId,
-              reason: 'onUpdate_returned_false',
-            })
             return
           }
 
           const updatedAt = Date.now()
-lastAcceptedSnapshotAt = performance.now()
+          lastAcceptedSnapshotAt = performance.now()
           reconnectAttempt = 0
-          clearReconnectTimer('torrents-applied')
+          clearReconnectTimer()
           setLastUpdatedAt(updatedAt)
           setConnectionState('connected')
-
-          diagLog('torrents:applied', {
-            effectId,
-            sourceId,
-            parsedVersion: eventVersion,
-            sessionInstanceId,
-            lastUpdatedAt: updatedAt,
-          })
         } catch (error) {
-          diagLog('torrents:parse-failed', {
-            effectId,
-            sourceId,
-            error: error instanceof Error ? error.message : String(error),
-          })
           console.error('Failed to parse torrent SSE event:', error)
         }
       })
 
       source.onerror = () => {
         if (!isCurrentSource()) {
-          diagLog('source:onerror-ignored', {
-            effectId,
-            sourceId,
-            disposed,
-            superseded: activeSource !== source,
-            readyState: source.readyState,
-          })
           return
         }
 
         if (source.readyState === EventSource.CLOSED) {
-          diagLog('source:onerror', {
-            effectId,
-            sourceId,
-            readyState: source.readyState,
-            mode: 'closed-explicit-recreation',
-            sessionInstanceId,
-          })
-          closeActiveSource('onerror-closed')
+          closeActiveSource()
           setConnectionState('disconnected')
           scheduleReconnect()
         } else {
-          diagLog('source:onerror', {
-            effectId,
-            sourceId,
-            readyState: source.readyState,
-            mode: 'native-reconnect',
-            sessionInstanceId,
-          })
           // Keep the EventSource open so the browser retries natively while CONNECTING.
           setConnectionState('reconnecting')
         }
@@ -354,39 +202,30 @@ lastAcceptedSnapshotAt = performance.now()
       }
     }
 
-    connect('initial')
+    connect()
     const watchdogTimer = setInterval(() => {
-  if (disposed || activeSource === null) {
-    return
-  }
+      if (disposed || activeSource === null) {
+        return
+      }
 
-  const elapsedMs =
-    performance.now() - lastAcceptedSnapshotAt
+      const elapsedMs = performance.now() - lastAcceptedSnapshotAt
 
-  if (elapsedMs < SSE_STALL_TIMEOUT_MS) {
-    return
-  }
+      if (elapsedMs < SSE_STALL_TIMEOUT_MS) {
+        return
+      }
 
-  diagLog('watchdog:stall-detected', {
-    effectId,
-    sourceId: activeSourceId,
-    readyState: activeSource.readyState,
-    elapsedMs,
-  })
+      closeActiveSource()
+      setConnectionState('reconnecting')
+      scheduleReconnect()
 
-  closeActiveSource('watchdog-stall')
-  setConnectionState('reconnecting')
-  scheduleReconnect()
-
-  onError?.()
-}, SSE_WATCHDOG_INTERVAL_MS)
+      onError?.()
+    }, SSE_WATCHDOG_INTERVAL_MS)
 
     return () => {
-      diagLog('effect:cleanup', { effectId, activeSourceId })
       disposed = true
       clearInterval(watchdogTimer)
-      clearReconnectTimer('effect-cleanup')
-      closeActiveSource('effect-cleanup')
+      clearReconnectTimer()
+      closeActiveSource()
     }
   }, [onUpdate, onSession, onError])
 

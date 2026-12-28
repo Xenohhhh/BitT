@@ -15,6 +15,7 @@ const originalCwd = process.cwd()
 process.chdir(temp)
 
 const engineClient = require(path.join(root, 'dist/engine/engine.client.js'))
+engineClient.isEngineInitialized = () => true
 const active = new Map()
 const hash = 'b'.repeat(40)
 let nextId = 300
