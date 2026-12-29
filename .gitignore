@@ -277,6 +277,7 @@ playwright/.cache/
 
 # Electron production artifacts
 desktop/release/
+desktop/release-packaged-verification/
 desktop/runtime/
 
 # Staged production resources

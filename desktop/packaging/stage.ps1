@@ -44,7 +44,8 @@ if (!(Test-Path $NodeRuntime)) {
     throw "Bundled Node runtime not found: $NodeRuntime"
 }
 
-# 4. Verify engine runtime files.
+# 4. Stage the canonical Windows Release engine and its runtime DLLs.
+$CanonicalEngineDirectory = Join-Path $ProjectRoot "engine/build-vcpkg2/Release"
 $EngineDirectory = Join-Path $PSScriptRoot "engine"
 
 $RequiredEngineFiles = @(
@@ -54,10 +55,35 @@ $RequiredEngineFiles = @(
     "libssl-3-x64.dll"
 )
 
+# Clear only generated engine staging resources first so a failed copy cannot
+# leave old binaries available for a later packaging command.
+Reset-Directory $EngineDirectory
+
 foreach ($File in $RequiredEngineFiles) {
-    if (!(Test-Path (Join-Path $EngineDirectory $File))) {
-        throw "Required engine file missing: $File"
+    $SourceFile = Join-Path $CanonicalEngineDirectory $File
+    if (!(Test-Path -LiteralPath $SourceFile -PathType Leaf)) {
+        throw "Canonical Release engine file missing: $SourceFile"
     }
+
+    $SourceHash = (Get-FileHash -LiteralPath $SourceFile -Algorithm SHA256 -ErrorAction Stop).Hash
+    $StagedFile = Join-Path $EngineDirectory $File
+    try {
+        Copy-Item -LiteralPath $SourceFile -Destination $StagedFile -Force -ErrorAction Stop
+    }
+    catch {
+        throw "Failed to stage engine file '$File' from '$SourceFile': $($_.Exception.Message)"
+    }
+
+    if (!(Test-Path -LiteralPath $StagedFile -PathType Leaf)) {
+        throw "Engine staging did not produce required file: $StagedFile"
+    }
+
+    $StagedHash = (Get-FileHash -LiteralPath $StagedFile -Algorithm SHA256 -ErrorAction Stop).Hash
+    if ($StagedHash -ne $SourceHash) {
+        throw "Engine staging hash mismatch for '$File' (source $SourceHash, staged $StagedHash)"
+    }
+
+    Write-Host "Verified engine resource $File ($StagedHash)"
 }
 
 # 5. Verify production backend dependencies.
