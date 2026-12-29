@@ -2,6 +2,7 @@ import { app } from "electron";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
+import { resolveBackendDataDirectory } from "./qa-profile";
 
 const BACKEND_PORT = 3000;
 const HEALTH_URL = `http://127.0.0.1:${BACKEND_PORT}/health`;
@@ -57,6 +58,8 @@ function delay(ms: number): Promise<void> {
 }
 
 function getBackendPaths() {
+  const qaProfileArgument = process.argv.find((arg) => arg.startsWith("--bitt-qa-profile="));
+  const qaProfilePath = qaProfileArgument ? app.getPath("userData") : undefined;
   if (app.isPackaged) {
     const resourcesPath = process.resourcesPath;
 
@@ -74,7 +77,12 @@ function getBackendPaths() {
         "engine",
         "tcp_server.exe",
       ),
-      dataDirectory: path.join(app.getPath("userData"), "data"),
+      dataDirectory: resolveBackendDataDirectory({
+        isPackaged: true,
+        userDataPath: app.getPath("userData"),
+        developmentDataPath: "",
+        qaProfilePath,
+      }),
     };
   }
 
@@ -92,9 +100,13 @@ function getBackendPaths() {
       "Release",
       "tcp_server.exe",
     ),
-    dataDirectory: process.env.BITT_QA_DATA_DIR
-      ? path.resolve(process.env.BITT_QA_DATA_DIR)
-      : path.join(backendDirectory, "data"),
+    dataDirectory: resolveBackendDataDirectory({
+      isPackaged: false,
+      userDataPath: app.getPath("userData"),
+      developmentDataPath: path.join(backendDirectory, "data"),
+      qaDataDirectory: process.env.BITT_QA_DATA_DIR,
+      qaProfilePath,
+    }),
   };
 }
 

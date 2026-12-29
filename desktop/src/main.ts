@@ -1,10 +1,29 @@
 import { app, BrowserWindow, session, ipcMain, dialog } from "electron";
 import { configureSessionSecurity } from "./config/security";
 import { startBackend, stopBackend } from "./services/backend-manager";
+import { configureQaProfile, verifyQaProfilePaths } from "./services/qa-profile";
 import { access, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+let qaProfilePath: string | undefined;
+let qaProfileInitializationFailed = false;
+
+try {
+  const projectRoot = path.resolve(__dirname, "../..");
+  qaProfilePath = configureQaProfile(app, process.argv, [
+    path.join(projectRoot, "backend", "data"),
+    ...(process.env.BITT_QA_DATA_DIR ? [process.env.BITT_QA_DATA_DIR] : []),
+  ]);
+} catch (error) {
+  qaProfileInitializationFailed = true;
+  console.error(
+    "[Electron] QA profile initialization failed; startup is stopping without using the normal profile:",
+    error,
+  );
+  app.exit(1);
+}
 
 const DEV_SERVER_URL = "http://localhost:5173";
 
@@ -278,9 +297,11 @@ async function shutdownApplication(): Promise<void> {
   }
 }
 
-const hasSingleInstanceLock = app.requestSingleInstanceLock();
+const hasSingleInstanceLock = !qaProfileInitializationFailed && app.requestSingleInstanceLock();
 
-if (!hasSingleInstanceLock) {
+if (qaProfileInitializationFailed) {
+  // app.exit(1) was requested above. Do not request a lock or start the backend.
+} else if (!hasSingleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
@@ -292,6 +313,9 @@ if (!hasSingleInstanceLock) {
     registerIPCHandlers();
 
     try {
+      if (qaProfilePath) {
+        verifyQaProfilePaths(app, qaProfilePath);
+      }
       await startBackend();
 
       if (isQuitting) {
