@@ -386,3 +386,22 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.torrent-status-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.torrent-error-message {
+  max-width: 280px;
+  color: #b42318;
+  overflow-wrap: anywhere;
+}
+
+.torrent-error-detail > span:last-child {
+  max-width: 320px;
+  color: #b42318;
+  overflow-wrap: anywhere;
+  text-align: right;
+}

@@ -1,0 +1,82 @@
+{
+  "name": "bitt-desktop",
+  "version": "1.0.0",
+  "description": "BitT desktop BitTorrent client",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "electron .",
+    "dev": "npm run build && npm start",
+    "typecheck": "tsc --noEmit",
+    "stage": "powershell -NoProfile -ExecutionPolicy Bypass -File packaging/stage.ps1",
+    "dist": "npm run build && npm run stage && electron-builder --win nsis"
+  },
+  "keywords": [
+    "bittorrent",
+    "electron",
+    "desktop"
+  ],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "electron": "^45.8.1",
+    "electron-builder": "^26.18.0",
+    "typescript": "^7.0.2"
+  },
+  "build": {
+    "appId": "com.bitt.desktop",
+    "productName": "BitT",
+    "asar": true,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "runtime",
+        "to": "runtime"
+      },
+      {
+        "from": "packaging/backend",
+        "to": "backend",
+        "filter": [
+          "dist/**/*",
+          "package.json",
+          "package-lock.json"
+        ]
+      },
+      {
+        "from": "packaging/backend/node_modules",
+        "to": "backend/node_modules",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "packaging/engine",
+        "to": "engine"
+      },
+      {
+        "from": "packaging/frontend",
+        "to": "frontend"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  }
+}

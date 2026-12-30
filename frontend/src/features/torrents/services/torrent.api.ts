@@ -1,5 +1,9 @@
 
 import apiClient from '../../../services/api/client'
+import {
+  isValidStatisticsVersion,
+  normalizeInstanceId,
+} from '../utils/snapshot.ordering'
 
 import type {
   AddTorrentRequest,
@@ -10,12 +14,30 @@ import type {
   Torrent,
 } from '../types/torrent.types'
 
-export async function getTorrents(): Promise<TorrentWithStatistics[]> {
+export interface TorrentSnapshot {
+  torrents: TorrentWithStatistics[]
+  version: number
+  instanceId: string | null
+}
+
+export async function getTorrents(): Promise<TorrentSnapshot> {
   const response = await apiClient.get<ApiResponse<TorrentWithStatistics[]>>(
     '/torrents',
   )
 
-  return response.data.data
+  if (!Array.isArray(response.data.data)) {
+    throw new Error('Invalid torrent snapshot payload')
+  }
+
+  if (!isValidStatisticsVersion(response.data.version)) {
+    throw new Error('Invalid torrent snapshot version')
+  }
+
+  return {
+    torrents: response.data.data,
+    version: response.data.version,
+    instanceId: normalizeInstanceId(response.data.instanceId),
+  }
 }
 
 export async function getTorrentById(
@@ -57,9 +79,11 @@ export async function resumeTorrent(id: string): Promise<Torrent> {
 
 export async function removeTorrent(
   id: string,
+  deleteDownloadedFiles = false,
 ): Promise<DeleteTorrentResponse> {
   const response = await apiClient.delete<DeleteTorrentResponse>(
     `/torrents/${id}`,
+    { data: { deleteDownloadedFiles } },
   )
 
   return response.data

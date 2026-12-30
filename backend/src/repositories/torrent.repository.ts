@@ -9,6 +9,9 @@ export interface TorrentRecord {
   name: string;
   torrent_path: string;
   save_path: string;
+  total_size: string | null;
+  owned_files_manifest: string | null;
+  storage_owner_token: string | null;
   info_hash_v1: string | null;
   info_hash_v2: string | null;
   desired_state: TorrentDesiredState;
@@ -22,6 +25,9 @@ export interface NewTorrentRecord {
   name: string;
   torrent_path: string;
   save_path: string;
+  total_size: string;
+  owned_files_manifest: string;
+  storage_owner_token: string;
   info_hash_v1: string | null;
   info_hash_v2: string | null;
 }
@@ -38,13 +44,16 @@ export function create(
       name,
       torrent_path,
       save_path,
+      total_size,
+      owned_files_manifest,
+      storage_owner_token,
       info_hash_v1,
       info_hash_v2,
       desired_state,
       created_at,
       updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'paused', ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, ?)
   `);
 
   statement.run(
@@ -53,6 +62,9 @@ export function create(
     torrent.name,
     torrent.torrent_path,
     torrent.save_path,
+    torrent.total_size,
+    torrent.owned_files_manifest,
+    torrent.storage_owner_token,
     torrent.info_hash_v1,
     torrent.info_hash_v2,
     now,
@@ -162,6 +174,27 @@ export function updateInfoHashes(
     infoHashV1,
     infoHashV2,
     id
+  );
+
+  return result.changes > 0;
+}
+
+export function updateTotalSize(
+  id: string,
+  totalSize: string,
+): boolean {
+  const statement = db.prepare(`
+    UPDATE torrents
+    SET total_size = ?,
+        updated_at = ?
+    WHERE id = ?
+      AND total_size IS NULL
+  `);
+
+  const result = statement.run(
+    totalSize,
+    new Date().toISOString(),
+    id,
   );
 
   return result.changes > 0;

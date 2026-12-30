@@ -1,27 +1,30 @@
+
 'use strict'
 
 // A separate Node.js process for each simulated backend startup.
-// Its current working directory is supplied by the parent test and points to
-// a unique OS temporary directory, so connection.ts opens only disposable data/bitt.db.
+// Its current working directory points to a unique temporary directory.
 const assert = require('node:assert/strict')
 const path = require('node:path')
+
 const backendRoot = path.resolve(__dirname, '../..')
 const stage = process.argv[2]
+
 const dbModule = require(path.join(backendRoot, 'dist/database/connection.js'))
 const repository = require(path.join(backendRoot, 'dist/repositories/torrent.repository.js'))
 const engineClient = require(path.join(backendRoot, 'dist/engine/engine.client.js'))
-const { recoverTorrents } = require(path.join(backendRoot, 'dist/services/recovery.service.js'))
+const { recoverTorrentsAndAcknowledge } = require(path.join(backendRoot, 'dist/services/recovery.service.js'))
 
 const paths = {
   active: 'C:/bitt-test/active.torrent',
   paused: 'C:/bitt-test/paused.torrent',
 }
+
 const calls = []
 const createdIds = new Set()
-const oldLog = console.info
-const oldWarn = console.warn
-const oldError = console.error
-// Capture recovery output so STDOUT contains one machine-readable JSON result.
+let continueRecovery = true
+let currentGeneration = true
+let generationCheckCount = 0
+
 console.info = () => {}
 console.warn = () => {}
 console.error = () => {}
@@ -33,45 +36,94 @@ function seed() {
     name: 'Active Test ISO',
     torrent_path: paths.active,
     save_path: 'C:/bitt-test/downloads',
+    total_size: '9007199254740993',
     info_hash_v1: 'a'.repeat(40),
     info_hash_v2: null,
   })
+
   const paused = repository.create({
     id: '22222222-2222-4222-8222-222222222222',
     engine_id: 72,
     name: 'Paused Test ISO',
     torrent_path: paths.paused,
     save_path: 'C:/bitt-test/downloads',
+    total_size: '0',
     info_hash_v1: null,
     info_hash_v2: 'b'.repeat(64),
   })
+
   assert.equal(repository.updateDesiredState(active.id, 'active'), true)
+
   return { activeId: active.id, pausedId: paused.id }
 }
 
 function installFakeEngine(mode) {
-  engineClient.sendEngineRequest = async (method, params = {}) => {
+  engineClient.completeEngineRecovery = async () => {
+    calls.push({ method: 'complete_recovery', params: {} })
+    if (mode === 'ack-failure') throw new Error('Simulated acknowledgement failure')
+  }
+
+  engineClient.sendRecoveryEngineRequest = async (method, params = {}) => {
     calls.push({ method, params })
+
     if (method === 'add_torrent') {
       const active = params.torrentPath === paths.active
       const torrentId = active ? 501 : 502
-      if (mode === 'add-failure' && active) throw new Error('Simulated add failure')
-      if (mode === 'invalid-response' && active) return { success: true, torrentId: 'invalid', added: true, alreadyExists: false }
-      if (mode === 'already-exists' && active) return { success: true, torrentId, added: false, alreadyExists: true }
+
+      if (mode === 'add-failure' && active) {
+        throw new Error('Simulated add failure')
+      }
+
+      if (mode === 'invalid-response' && active) {
+        return {
+          success: true,
+          torrentId: 'invalid',
+          added: true,
+          alreadyExists: false,
+        }
+      }
+
+      if (mode === 'already-exists' && active) {
+        return {
+          success: true,
+          torrentId,
+          added: false,
+          alreadyExists: true,
+        }
+      }
+
       createdIds.add(torrentId)
-      return { success: true, torrentId, added: true, alreadyExists: false }
+
+      if (mode === 'shutdown-cancel') continueRecovery = false
+
+      return {
+        success: true,
+        torrentId,
+        added: true,
+        alreadyExists: false,
+      }
     }
+
     if (method === 'resume_torrent') {
-      if ((mode === 'resume-failure' || mode === 'already-exists' || mode === 'cleanup-failure') && params.torrentId === 501) {
+      if (
+        ['resume-failure', 'already-exists', 'cleanup-failure'].includes(mode) &&
+        params.torrentId === 501
+      ) {
         throw new Error('Simulated resume failure')
       }
+
       return { success: true }
     }
+
     if (method === 'remove_torrent') {
-      if (mode === 'cleanup-failure') throw new Error('Simulated cleanup failure')
+      if (mode === 'cleanup-failure') {
+        throw new Error('Simulated cleanup failure')
+      }
+
       createdIds.delete(params.torrentId)
       return { success: true }
     }
+
     throw new Error(`Unexpected IPC method ${method}`)
   }
 }
@@ -81,11 +133,39 @@ async function main() {
     const ids = seed()
     return { ids, rows: repository.findAll() }
   }
-  if (!stage.startsWith('recover:')) throw new Error(`Unknown stage: ${stage}`)
+
+  if (!stage.startsWith('recover:')) {
+    throw new Error(`Unknown stage: ${stage}`)
+  }
+
   const mode = stage.slice('recover:'.length)
   installFakeEngine(mode)
-  await recoverTorrents()
-  return { rows: repository.findAll(), calls, createdIds: [...createdIds] }
+
+  if (mode === 'zero') {
+    // Initialize the isolated database with no torrent records.
+    repository.findAll()
+  }
+
+  let recoveryError = null
+
+  try {
+    await recoverTorrentsAndAcknowledge(
+      () => mode === 'stale-generation'
+        ? ++generationCheckCount < 8
+        : currentGeneration,
+      () => continueRecovery
+    )
+  } catch (error) {
+    recoveryError = error instanceof Error ? error.message : String(error)
+  }
+
+  return {
+    rows: repository.findAll(),
+    calls,
+    createdIds: [...createdIds],
+    recoveryError,
+    completionCalls: calls.filter(call => call.method === 'complete_recovery'),
+  }
 }
 
 main()
@@ -94,10 +174,12 @@ main()
     process.stdout.write(`${JSON.stringify(result)}\n`)
   })
   .catch(error => {
-    console.info = oldLog
-    console.warn = oldWarn
-    console.error = oldError
     process.stderr.write(`${error.stack || error}\n`)
     process.exitCode = 1
-    try { dbModule.closeDatabase() } catch { /* preserve original failure */ }
+
+    try {
+      dbModule.closeDatabase()
+    } catch {
+      // Preserve the original failure.
+    }
   })

@@ -1,4 +1,3 @@
-
 const net = require("net");
 
 const { createComponentLogger } = require("../observability/logger");
@@ -19,12 +18,8 @@ let nextId = 1;
 
 const pendingRequests = new Map();
 
-
 function createFrame(message) {
-  const payload = Buffer.from(
-    JSON.stringify(message),
-    "utf8"
-  );
+  const payload = Buffer.from(JSON.stringify(message), "utf8");
 
   if (payload.length === 0 || payload.length > MAX_PAYLOAD) {
     throw new Error("Invalid payload size");
@@ -35,7 +30,6 @@ function createFrame(message) {
 
   return Buffer.concat([header, payload]);
 }
-
 
 function rejectAllPending(error) {
   const rejectedCount = pendingRequests.size;
@@ -52,25 +46,25 @@ function rejectAllPending(error) {
       {
         event: "pending_requests_rejected",
         count: rejectedCount,
-        error_message: error.message
+        error_message: error.message,
       },
-      "All pending IPC requests rejected"
+      "All pending IPC requests rejected",
     );
   }
 }
 
-
 function handleEngineCrash(error) {
-  const crashError = error instanceof Error
-    ? error
-    : new Error("C++ engine terminated unexpectedly");
+  const crashError =
+    error instanceof Error
+      ? error
+      : new Error("C++ engine terminated unexpectedly");
 
   log.error(
     {
       event: "engine_crash_handled",
-      error: crashError
+      error: crashError,
     },
-    "Handling engine crash in TCP client"
+    "Handling engine crash in TCP client",
   );
 
   // Prevent any new requests.
@@ -85,7 +79,6 @@ function handleEngineCrash(error) {
   }
 }
 
-
 function handleNotification(notification) {
   const { method, params } = notification;
 
@@ -94,9 +87,9 @@ function handleNotification(notification) {
       log.info(
         {
           event: "torrent_state_changed",
-          params
+          params,
         },
-        "Torrent state changed"
+        "Torrent state changed",
       );
       break;
 
@@ -104,38 +97,31 @@ function handleNotification(notification) {
       log.warn(
         {
           event: "unknown_engine_notification",
-          method
+          method,
         },
-        "Received unknown engine notification"
+        "Received unknown engine notification",
       );
   }
 }
 
-
 function handleData(chunk) {
-  receiveBuffer = Buffer.concat([
-    receiveBuffer,
-    chunk
-  ]);
+  receiveBuffer = Buffer.concat([receiveBuffer, chunk]);
 
   while (receiveBuffer.length >= HEADER_SIZE) {
     const payloadLength = receiveBuffer.readUInt32BE(0);
 
-    if (
-      payloadLength === 0 ||
-      payloadLength > MAX_PAYLOAD
-    ) {
+    if (payloadLength === 0 || payloadLength > MAX_PAYLOAD) {
       const error = new Error(
-        `Invalid response payload length: ${payloadLength}`
+        `Invalid response payload length: ${payloadLength}`,
       );
 
       log.error(
         {
           event: "invalid_response_frame",
           payload_length: payloadLength,
-          max_payload: MAX_PAYLOAD
+          max_payload: MAX_PAYLOAD,
         },
-        error.message
+        error.message,
       );
 
       rejectAllPending(error);
@@ -149,10 +135,7 @@ function handleData(chunk) {
       return;
     }
 
-    const payload = receiveBuffer.subarray(
-      HEADER_SIZE,
-      frameLength
-    );
+    const payload = receiveBuffer.subarray(HEADER_SIZE, frameLength);
 
     receiveBuffer = receiveBuffer.subarray(frameLength);
 
@@ -166,9 +149,9 @@ function handleData(chunk) {
       log.error(
         {
           event: "invalid_json_response",
-          err
+          err,
         },
-        error.message
+        error.message,
       );
 
       rejectAllPending(error);
@@ -193,9 +176,9 @@ function handleData(chunk) {
         log.warn(
           {
             event: "unknown_response_id",
-            request_id: response.id
+            request_id: response.id,
           },
-          "Received response with unknown request ID"
+          "Received response with unknown request ID",
         );
 
         continue;
@@ -208,7 +191,7 @@ function handleData(chunk) {
 
       if (response.error) {
         const error = new Error(
-          `${response.error.code}: ${response.error.message}`
+          `${response.error.code}: ${response.error.message}`,
         );
 
         log.error(
@@ -218,9 +201,9 @@ function handleData(chunk) {
             method: pending.method,
             duration_ms: durationMs,
             error_code: response.error.code,
-            error_message: response.error.message
+            error_message: response.error.message,
           },
-          "IPC request returned an error"
+          "IPC request returned an error",
         );
 
         pending.reject(error);
@@ -230,9 +213,9 @@ function handleData(chunk) {
             event: "ipc_response_received",
             request_id: response.id,
             method: pending.method,
-            duration_ms: durationMs
+            duration_ms: durationMs,
           },
-          "IPC response received"
+          "IPC response received",
         );
 
         pending.resolve(response.result);
@@ -243,13 +226,12 @@ function handleData(chunk) {
 
     log.warn(
       {
-        event: "unrecognized_json_rpc_message"
+        event: "unrecognized_json_rpc_message",
       },
-      "Received unrecognized JSON-RPC message"
+      "Received unrecognized JSON-RPC message",
     );
   }
 }
-
 
 function connectToEngine() {
   if (connectionState === "CONNECTED") {
@@ -257,18 +239,14 @@ function connectToEngine() {
   }
 
   if (connectionState === "CONNECTING") {
-    return Promise.reject(
-      new Error("Connection attempt already in progress")
-    );
+    return Promise.reject(new Error("Connection attempt already in progress"));
   }
 
   token = process.env.BITT_IPC_TOKEN;
 
   if (!token) {
     return Promise.reject(
-      new Error(
-        "BITT_IPC_TOKEN must be set to the engine session secret"
-      )
+      new Error("BITT_IPC_TOKEN must be set to the engine session secret"),
     );
   }
 
@@ -280,14 +258,14 @@ function connectToEngine() {
     {
       event: "ipc_connection_started",
       host: HOST,
-      port: PORT
+      port: PORT,
     },
-    "Connecting to C++ engine"
+    "Connecting to C++ engine",
   );
 
   client = net.createConnection({
     host: HOST,
-    port: PORT
+    port: PORT,
   });
 
   return new Promise((resolve, reject) => {
@@ -300,9 +278,9 @@ function connectToEngine() {
         {
           event: "ipc_connected",
           host: HOST,
-          port: PORT
+          port: PORT,
         },
-        "Connected to C++ engine"
+        "Connected to C++ engine",
       );
 
       connectionSettled = true;
@@ -318,14 +296,12 @@ function connectToEngine() {
         {
           event: "ipc_server_ended_stream",
           incomplete_frame: receiveBuffer.length !== 0,
-          remaining_buffer_bytes: receiveBuffer.length
+          remaining_buffer_bytes: receiveBuffer.length,
         },
-        "Server ended its sending stream"
+        "Server ended its sending stream",
       );
 
-      rejectAllPending(
-        new Error("Server ended the connection")
-      );
+      rejectAllPending(new Error("Server ended the connection"));
     });
 
     client.on("error", (err) => {
@@ -334,9 +310,9 @@ function connectToEngine() {
       log.error(
         {
           event: "ipc_socket_error",
-          err
+          err,
         },
-        "IPC socket error"
+        "IPC socket error",
       );
 
       rejectAllPending(err);
@@ -352,14 +328,12 @@ function connectToEngine() {
 
       log.info(
         {
-          event: "ipc_connection_closed"
+          event: "ipc_connection_closed",
         },
-        "IPC connection closed"
+        "IPC connection closed",
       );
 
-      rejectAllPending(
-        new Error("Connection closed")
-      );
+      rejectAllPending(new Error("Connection closed"));
 
       if (!connectionSettled) {
         connectionSettled = true;
@@ -369,29 +343,20 @@ function connectToEngine() {
   });
 }
 
-
-function sendRequest(
-  method,
-  params = {},
-  timeout = REQUEST_TIMEOUT_MS
-) {
+function sendRequest(method, params = {}, timeout = REQUEST_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    if (
-      connectionState !== "CONNECTED" ||
-      !client ||
-      !client.writable
-    ) {
+    if (connectionState !== "CONNECTED" || !client || !client.writable) {
       const error = new Error(
-        `Cannot send request: socket is ${connectionState}`
+        `Cannot send request: socket is ${connectionState}`,
       );
 
       log.warn(
         {
           event: "ipc_request_rejected",
           method,
-          connection_state: connectionState
+          connection_state: connectionState,
         },
-        error.message
+        error.message,
       );
 
       reject(error);
@@ -405,7 +370,7 @@ function sendRequest(
       id,
       method,
       params,
-      token
+      token,
     };
 
     let frame;
@@ -418,9 +383,9 @@ function sendRequest(
           event: "ipc_request_serialization_failed",
           request_id: id,
           method,
-          err
+          err,
         },
-        "Failed to serialize IPC request"
+        "Failed to serialize IPC request",
       );
 
       reject(err);
@@ -438,9 +403,7 @@ function sendRequest(
 
       const durationMs = Date.now() - pending.startedAt;
 
-      const error = new Error(
-        `Request ${id} timed out after ${timeout}ms`
-      );
+      const error = new Error(`Request ${id} timed out after ${timeout}ms`);
 
       log.warn(
         {
@@ -448,9 +411,9 @@ function sendRequest(
           request_id: id,
           method,
           timeout_ms: timeout,
-          duration_ms: durationMs
+          duration_ms: durationMs,
         },
-        error.message
+        error.message,
       );
 
       pending.reject(error);
@@ -461,7 +424,7 @@ function sendRequest(
       reject,
       timer,
       method,
-      startedAt
+      startedAt,
     });
 
     log.debug(
@@ -469,9 +432,9 @@ function sendRequest(
         event: "ipc_request_sent",
         request_id: id,
         method,
-        timeout_ms: timeout
+        timeout_ms: timeout,
       },
-      "IPC request sent"
+      "IPC request sent",
     );
 
     client.write(frame, (err) => {
@@ -488,9 +451,9 @@ function sendRequest(
             event: "ipc_write_failed",
             request_id: id,
             method,
-            err
+            err,
           },
-          "Failed to write IPC request"
+          "Failed to write IPC request",
         );
 
         pending.reject(err);
@@ -499,11 +462,9 @@ function sendRequest(
   });
 }
 
-
 function shutdownEngine() {
   return sendRequest("shutdown_engine");
 }
-
 
 function disconnect(timeout = 1000) {
   if (!client || client.destroyed) {
@@ -516,9 +477,9 @@ function disconnect(timeout = 1000) {
   log.info(
     {
       event: "ipc_disconnect_started",
-      timeout_ms: timeout
+      timeout_ms: timeout,
     },
-    "Disconnecting from C++ engine"
+    "Disconnecting from C++ engine",
   );
 
   return new Promise((resolve) => {
@@ -535,9 +496,9 @@ function disconnect(timeout = 1000) {
 
       log.info(
         {
-          event: "ipc_disconnect_completed"
+          event: "ipc_disconnect_completed",
         },
-        "IPC disconnection completed"
+        "IPC disconnection completed",
       );
 
       resolve();
@@ -549,9 +510,9 @@ function disconnect(timeout = 1000) {
       log.warn(
         {
           event: "ipc_disconnect_timeout",
-          timeout_ms: timeout
+          timeout_ms: timeout,
         },
-        "TCP connection did not close in time. Destroying socket"
+        "TCP connection did not close in time. Destroying socket",
       );
 
       socket.destroy();
@@ -566,11 +527,9 @@ function disconnect(timeout = 1000) {
   });
 }
 
-
 function getConnectionState() {
   return connectionState;
 }
-
 
 module.exports = {
   connectToEngine,
@@ -578,5 +537,5 @@ module.exports = {
   shutdownEngine,
   disconnect,
   getConnectionState,
-  handleEngineCrash
+  handleEngineCrash,
 };

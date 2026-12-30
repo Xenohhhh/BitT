@@ -15,6 +15,7 @@ const originalCwd = process.cwd()
 process.chdir(temp)
 
 const engineClient = require(path.join(root, 'dist/engine/engine.client.js'))
+engineClient.isEngineInitialized = () => true
 const active = new Map()
 const hash = 'b'.repeat(40)
 let nextId = 300
@@ -23,10 +24,25 @@ let failStatus = false
 engineClient.sendEngineRequest = async (method, params = {}) => {
   switch (method) {
     case 'inspect_torrent':
-      return { success: true, metadata: { name: 'SSE Test ISO', infoHashes: { v1: hash } } }
+      return {
+        success: true,
+        metadata: {
+          name: 'SSE Test ISO',
+          totalSize: '1000',
+          files: [{ path: 'payload.bin', size: 1000 }],
+          infoHashes: { v1: hash },
+        },
+      }
     case 'add_torrent': {
       const torrentId = nextId++
-      active.set(torrentId, { paused: true })
+      active.set(torrentId, {
+        paused: true,
+        state: 'checking_files',
+        checking: true,
+        progress: 0,
+        downloadRate: 250,
+        uploadRate: 125,
+      })
       return { success: true, torrentId, name: 'SSE Test ISO', added: true, alreadyExists: false }
     }
     case 'get_torrent_status': {
@@ -34,10 +50,13 @@ engineClient.sendEngineRequest = async (method, params = {}) => {
       const torrent = active.get(params.torrentId)
       if (!torrent) throw new Error('Not found')
       return {
-        torrentId: params.torrentId, name: 'SSE Test ISO', state: torrent.paused ? 'checking_files' : 'downloading',
-        paused: torrent.paused, progress: 0.4, downloaded: 400, total: 1000,
-        downloadRate: torrent.paused ? 0 : 250, uploadRate: 0,
+        torrentId: params.torrentId, name: 'SSE Test ISO', state: torrent.state,
+        paused: torrent.paused, checking: torrent.checking,
+        progress: torrent.progress, downloaded: 400, total: 1000,
+        downloadRate: torrent.downloadRate, uploadRate: torrent.uploadRate,
         connectedPeers: 2, connectedSeeds: 1, totalWanted: 1000, totalWantedDone: 400,
+        uploadMode: torrent.uploadMode ?? false, errorFile: torrent.errorFile ?? -1,
+        error: torrent.error ?? null,
       }
     }
     case 'resume_torrent':
@@ -109,11 +128,12 @@ async function subscribe() {
           if (!frame || frame.startsWith(':')) continue
           const lines = frame.split('\n')
           const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim() || 'message'
+          const id = lines.find(line => line.startsWith('id:'))?.slice(3).trim() || ''
           const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
           if (!data) continue
           let parsed
           try { parsed = JSON.parse(data) } catch { parsed = data }
-          const record = { event, data: parsed }
+          const record = { event, id, data: parsed }
           stream.events.push(record)
           // Keep bounded history for long-running connections.
           if (stream.events.length > 25) stream.events.shift()
@@ -164,13 +184,42 @@ test('SSE endpoint responds with correct headers and initial empty snapshot', as
 test('SSE publishes newly added torrent with persistent UUID and engine statistics', async () => {
   const s = await subscribe()
   try {
-    const res = await api('POST', '/api/torrents', { torrentPath: 'C:/fixtures/sse.torrent', savePath: 'C:/fixtures/downloads' })
+    const res = await api('POST', '/api/torrents', { torrentPath: 'C:/fixtures/sse.torrent', savePath: temp })
     assert.equal(res.status, 201)
     persistentId = res.data.data.id
     const event = await s.waitFor(e => e.event === 'torrents' && e.data.some?.(t => t.id === persistentId))
     assert.equal(event.data.length, 1)
-    assert.equal(event.data[0].engineStatus.progress, 0.4)
+    assert.equal(event.data[0].engineStatus.progress, 0)
+    assert.equal(event.data[0].engineStatus.checking, true)
     assert.equal(event.data[0].engineStatus.paused, true)
+    assert.equal(event.data[0].engineStatus.downloadRate, 0)
+    assert.equal(event.data[0].engineStatus.uploadRate, 0)
+    assert.ok(Number(event.id) > 0)
+  } finally { s.close() }
+})
+
+test('SSE exposes checking at zero progress then reports verified progress after checking', async () => {
+  const s = await subscribe()
+  try {
+    const checking = await s.waitFor(e =>
+      e.event === 'torrents' &&
+      e.data.some?.(item => item.id === persistentId && item.engineStatus?.checking === true),
+    )
+    const initial = checking.data.find(item => item.id === persistentId).engineStatus
+    assert.equal(initial.progress, 0)
+    assert.equal(initial.paused, true)
+
+    const torrent = active.get(300)
+    torrent.checking = false
+    torrent.state = 'finished'
+    torrent.progress = 0.65
+    const completed = await s.waitFor(e =>
+      e.event === 'torrents' &&
+      e.data.some?.(item => item.id === persistentId && item.engineStatus?.checking === false),
+    )
+    const verified = completed.data.find(item => item.id === persistentId).engineStatus
+    assert.equal(verified.progress, 0.65)
+    assert.equal(verified.paused, true)
   } finally { s.close() }
 })
 
@@ -185,6 +234,47 @@ test('two SSE subscribers both receive resume updates', async () => {
     assert.equal(a.data[0].engineStatus.downloadRate, 250)
     assert.equal(b.data[0].desired_state, 'active')
   } finally { first.close(); second.close() }
+})
+
+test('SSE seeding snapshot zeros download rate while preserving upload rate', async () => {
+  const s = await subscribe()
+  try {
+    const torrent = active.get(300)
+    torrent.paused = false
+    torrent.state = 'seeding'
+    torrent.downloadRate = 180
+    torrent.uploadRate = 720
+
+    const event = await s.waitFor(e =>
+      e.event === 'torrents' &&
+      e.data.some?.(item => item.id === persistentId && item.engineStatus?.state === 'seeding'),
+    )
+    const status = event.data[0].engineStatus
+    assert.equal(status.downloadRate, 0)
+    assert.equal(status.uploadRate, 720)
+    assert.ok(Number(event.id) > 0)
+  } finally { s.close() }
+})
+
+test('SSE publishes structured storage errors for the affected torrent', async () => {
+  const s = await subscribe()
+  try {
+    const torrent = active.get(300)
+    torrent.uploadMode = true
+    torrent.error = {
+      kind: 'storage', code: 28, category: 'generic',
+      message: 'No space left on device', file: 'Q:/Downloads/payload.bin',
+      operation: 5, diskFull: true,
+    }
+    const event = await s.waitFor(e =>
+      e.event === 'torrents' &&
+      e.data.some?.(item => item.id === persistentId && item.engineStatus?.error?.diskFull),
+    )
+    const status = event.data.find(item => item.id === persistentId).engineStatus
+    assert.equal(status.error.kind, 'storage')
+    assert.equal(status.error.message, 'No space left on device')
+    assert.equal(status.uploadMode, true)
+  } finally { s.close() }
 })
 
 test('engine statistics outage keeps torrent record and emits null engineStatus', async () => {

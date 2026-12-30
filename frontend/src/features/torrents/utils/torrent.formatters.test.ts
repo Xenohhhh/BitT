@@ -15,6 +15,19 @@ describe('formatBytes', () => {
     expect(formatBytes(1024 ** 4)).toBe('1.00 TiB')
   })
 
+  it('formats exact decimal byte counts without losing large integer precision', () => {
+    expect(formatBytes('7340032')).toBe('7.00 MiB')
+    expect(formatBytes('9007199254740993')).toBe('8192.00 TiB')
+    expect(formatBytes('0')).toBe('0 B')
+  })
+
+  it('does not fabricate a size when persisted metadata is missing or invalid', () => {
+    expect(formatBytes(null)).toBe('—')
+    expect(formatBytes(undefined)).toBe('—')
+    expect(formatBytes('unknown')).toBe('—')
+    expect(formatBytes('-1')).toBe('—')
+  })
+
   it('rejects negative and non-finite values', () => {
     expect(formatBytes(-1)).toBe('—')
     expect(formatBytes(NaN)).toBe('—')

@@ -6,8 +6,10 @@ export interface EngineTorrentStatus {
   name: string
   state: string
   paused: boolean
+  checking: boolean
   progress: number
   downloaded: number
+  // Engine's requestable/download counter; not authoritative torrent size.
   total: number
   downloadRate: number
   uploadRate: number
@@ -15,6 +17,17 @@ export interface EngineTorrentStatus {
   connectedSeeds: number
   totalWanted: number
   totalWantedDone: number
+  uploadMode?: boolean
+  errorFile?: number
+  error?: {
+    kind: 'storage' | 'torrent'
+    code: number
+    category: string
+    message: string
+    file: string
+    operation: number
+    diskFull: boolean
+  } | null
 }
 
 export interface Torrent {
@@ -23,6 +36,9 @@ export interface Torrent {
   name: string
   torrent_path: string
   save_path: string
+  // Exact decimal bytes from torrent_info::total_size(); null for legacy or
+  // unavailable metadata until it can be inspected.
+  total_size: string | null
   info_hash_v1: string | null
   info_hash_v2: string | null
   desired_state: TorrentDesiredState
@@ -45,6 +61,8 @@ export interface ApiResponse<T> {
   success: boolean
   message?: string
   count?: number
+  instanceId?: string
+  version?: number
   data: T
 }
 

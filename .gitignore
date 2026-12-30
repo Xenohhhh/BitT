@@ -274,3 +274,16 @@ Thumbs.db
 test-results/
 playwright-report/
 playwright/.cache/
+
+# Electron production artifacts
+desktop/release/
+desktop/release-packaged-verification/
+desktop/runtime/
+
+# Staged production resources
+desktop/packaging/backend/
+desktop/packaging/frontend/
+
+# Isolated real-system QA reports, logs and generated fixtures
+/qa/artifacts/
+desktop/packaging/engine/

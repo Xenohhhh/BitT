@@ -1,4 +1,3 @@
-
 import processManager from "./process_manager.js";
 import ipcClient from "./tcp_client.js";
 
@@ -15,12 +14,14 @@ export async function initializeEngine(): Promise<void> {
     processManager.isEngineRunning() &&
     ipcClient.getConnectionState() === "CONNECTED"
   ) {
+    initialized = false;
     return;
   }
 
+  initialized = false;
+
   try {
     await processManager.startEngine();
-
     await ipcClient.connectToEngine();
 
     const response: unknown = await ipcClient.sendRequest("get_status");
@@ -34,7 +35,6 @@ export async function initializeEngine(): Promise<void> {
       throw new Error("Engine health check failed");
     }
 
-    initialized = true;
   } catch (error) {
     initialized = false;
 
@@ -61,9 +61,29 @@ export async function shutdownEngine(): Promise<void> {
   }
 }
 
-// Check whether the engine is initialized.
+// Check whether the application is ready to use the engine.
 export function isEngineInitialized(): boolean {
   return initialized;
+}
+
+// Mark the application ready after torrent recovery completes.
+export function markEngineInitialized(): void {
+  if (
+    !processManager.isEngineRunning() ||
+    ipcClient.getConnectionState() !== "CONNECTED"
+  ) {
+    throw new Error("Cannot mark engine initialized: engine is unavailable");
+  }
+
+  initialized = true;
+}
+
+// Check whether the engine process and IPC are available.
+export function isEngineAvailable(): boolean {
+  return (
+    processManager.isEngineRunning() &&
+    ipcClient.getConnectionState() === "CONNECTED"
+  );
 }
 
 // Get the current engine process state.
@@ -91,13 +111,26 @@ export async function getEngineStatus(): Promise<EngineStatus> {
   return response as EngineStatus;
 }
 
-// Forward additional requests to the C++ engine.
+// Send ordinary application requests only when recovery is complete.
 export async function sendEngineRequest(
   method: string,
   params: Record<string, unknown> = {}
 ): Promise<unknown> {
   if (!initialized) {
     throw new Error("Engine is not initialized");
+  }
+
+  return ipcClient.sendRequest(method, params);
+}
+
+// Recovery-only requests: available after IPC reconnects,
+// even while ordinary application requests remain blocked.
+export async function sendRecoveryEngineRequest(
+  method: string,
+  params: Record<string, unknown> = {}
+): Promise<unknown> {
+  if (!isEngineAvailable()) {
+    throw new Error("Engine is unavailable during recovery");
   }
 
   return ipcClient.sendRequest(method, params);
@@ -116,15 +149,29 @@ export function onEngineRestartFailed(callback: (error: unknown) => void) {
   return processManager.onEngineRestartFailed(callback);
 }
 
-// Keep the initialization state synchronized with engine lifecycle events.
+// Keep readiness false when the engine crashes or restart fails.
 processManager.onEngineCrash(() => {
   initialized = false;
-});
-
-processManager.onEngineRecovered(() => {
-  initialized = true;
 });
 
 processManager.onEngineRestartFailed(() => {
   initialized = false;
 });
+
+// Acknowledge successful torrent recovery.
+export async function completeEngineRecovery(): Promise<void> {
+  if (!isEngineAvailable()) {
+    throw new Error("Engine is unavailable during recovery acknowledgement");
+  }
+
+  const response: unknown = await ipcClient.sendRequest("complete_recovery");
+
+  if (
+    typeof response !== "object" ||
+    response === null ||
+    !("success" in response) ||
+    response.success !== true
+  ) {
+    throw new Error("Engine did not acknowledge recovery completion");
+  }
+}

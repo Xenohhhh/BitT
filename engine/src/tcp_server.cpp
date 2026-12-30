@@ -398,8 +398,10 @@ json processRequest(
         try
         {
             AddTorrentResult addResult = manager.addTorrent(
-                params["torrentPath"].get<string>(),
-                params["savePath"].get<string>());
+                params["torrentPath"].get<std::string>(),
+                params["savePath"].get<std::string>(),
+                params.value("desiredPaused", false),
+                params.value("recoveryTorrent", false));
 
             const auto &handle = addResult.handle;
 
@@ -520,9 +522,27 @@ json processRequest(
         }
     }
 
+    // Backend acknowledges that every SQLite torrent was restored.
+    if (method == "complete_recovery")
+    {
+        try
+        {
+            manager.markRecoveryComplete();
+            return {
+                {"jsonrpc", "2.0"},
+                {"id", id},
+                {"result", {{"success", true}, {"message", "Recovery acknowledged"}}}};
+        }
+        catch (const std::exception &e)
+        {
+            return makeError(id, -32000, e.what());
+        }
+    }
+
     // Gracefully shut down the engine.
     if (method == "shutdown_engine")
     {
+        manager.markShutdownRequested();
         shutdownRequested = true;
 
         return {
@@ -768,11 +788,12 @@ int main()
         {{"host", "127.0.0.1"},
          {"port", 5000}});
 
+    // Initialize the torrent manager and recovery state
+    // before notifying the backend that the engine is ready.
+    TorrentManager manager;
+
     // IMPORTANT: Keep this exact line for Node.js readiness detection.
     cout << "ENGINE_READY" << endl;
-
-    // One manager (and one libtorrent session) for the engine lifetime.
-    TorrentManager manager;
 
     bool shutdownRequested = false;
 
@@ -817,6 +838,7 @@ int main()
     cout << "Shutting down C++ engine..." << endl;
 
     // 8. Cleanup server.
+    manager.shutdown();
     closesocket(listenSocket);
     WSACleanup();
 

@@ -17,6 +17,17 @@ export function getTorrentDisplayStatus(
         }
     }
 
+    if (status.error) {
+        return {
+            label: status.error.diskFull
+                ? 'Disk full'
+                : status.error.kind === 'storage'
+                    ? 'Storage error'
+                    : 'Torrent error',
+            className: 'status-error'
+        }
+    }
+
     if (status.paused) {
         return {
             label: "Paused",
@@ -84,4 +95,23 @@ export function getTorrentDisplayStatus(
                 className: 'status-unavailable',
             }
     }
+}
+
+export function getTorrentErrorMessage(
+    torrent: TorrentWithStatistics,
+): string | null {
+    const error = torrent.engineStatus?.error
+    if (!error) return null
+    return error.file
+        ? `${error.message} (${error.file})`
+        : error.message
+}
+
+export function shouldResumeTorrent(
+    torrent: TorrentWithStatistics,
+): boolean {
+    // A storage error can put libtorrent in upload mode without setting its
+    // paused flag. Keep desired state active, but offer explicit resume after
+    // the user frees space.
+    return torrent.desired_state !== 'active' || Boolean(torrent.engineStatus?.error)
 }

@@ -1,4 +1,36 @@
-export function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number | string | null | undefined): string {
+  if (typeof bytes === 'string') {
+    if (!/^(0|[1-9]\d*)$/.test(bytes)) {
+      return '—'
+    }
+
+    const exactBytes = BigInt(bytes)
+    if (exactBytes === 0n) {
+      return '0 B'
+    }
+
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
+    let unitIndex = 0
+    let divisor = 1n
+    while (exactBytes >= divisor * 1024n && unitIndex < units.length - 1) {
+      divisor *= 1024n
+      unitIndex += 1
+    }
+
+    if (unitIndex === 0) {
+      return `${exactBytes.toString()} B`
+    }
+
+    const roundedHundredths = (exactBytes * 100n + divisor / 2n) / divisor
+    const whole = roundedHundredths / 100n
+    const fraction = (roundedHundredths % 100n).toString().padStart(2, '0')
+    return `${whole}.${fraction} ${units[unitIndex]}`
+  }
+
+  if (bytes === null || bytes === undefined) {
+    return '—'
+  }
+
   if (!Number.isFinite(bytes) || bytes < 0) {
     return '—'
   }

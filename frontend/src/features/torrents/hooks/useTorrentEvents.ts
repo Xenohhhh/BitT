@@ -1,8 +1,13 @@
+
 import { useEffect, useState } from 'react'
 
 import type {
   TorrentWithStatistics,
 } from '../types/torrent.types'
+import {
+  isValidStatisticsVersion,
+  normalizeInstanceId,
+} from '../utils/snapshot.ordering'
 
 export type TorrentConnectionState =
   | 'connecting'
@@ -11,14 +16,26 @@ export type TorrentConnectionState =
   | 'disconnected'
 
 interface UseTorrentEventsOptions {
-  onUpdate: (torrents: TorrentWithStatistics[]) => void
+  onUpdate: (
+    torrents: TorrentWithStatistics[],
+    version: number,
+    instanceId: string | null,
+  ) => boolean | void
+  onSession?: (instanceId: string) => void
   onError?: () => void
 }
 
-const RECONNECT_DELAY = 3000
+const EVENTS_URL = import.meta.env.DEV
+  ? '/api/torrents/events'
+  : 'http://127.0.0.1:3000/api/torrents/events'
+
+const RECONNECT_DELAYS_MS = [1000, 2000, 3000]
+const SSE_STALL_TIMEOUT_MS = 10_000
+const SSE_WATCHDOG_INTERVAL_MS = 1_000
 
 export function useTorrentEvents({
   onUpdate,
+  onSession,
   onError,
 }: UseTorrentEventsOptions) {
   const [connectionState, setConnectionState] =
@@ -28,32 +45,103 @@ export function useTorrentEvents({
     useState<number | null>(null)
 
   useEffect(() => {
-    let eventSource: EventSource | null = null
-
-    let reconnectTimer:
-      ReturnType<typeof setTimeout> | null = null
-
     let disposed = false
+    let activeSource: EventSource | null = null
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    let reconnectAttempt = 0
+    let lastAcceptedSnapshotAt = performance.now()
+
+    function clearReconnectTimer() {
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+    }
+
+    function closeActiveSource() {
+      if (activeSource) {
+        activeSource.onopen = null
+        activeSource.onerror = null
+        activeSource.close()
+        activeSource = null
+      }
+    }
+
+    function scheduleReconnect() {
+      if (disposed || reconnectTimer !== null || activeSource !== null) {
+        return
+      }
+
+      const delayIndex = Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)
+      const waitMs = RECONNECT_DELAYS_MS[delayIndex]
+      reconnectAttempt += 1
+
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null
+        if (!disposed) {
+          connect()
+        }
+      }, waitMs)
+    }
 
     function connect() {
-      if (disposed) return
+      if (disposed) {
+        return
+      }
 
-      eventSource?.close()
+      clearReconnectTimer()
+      closeActiveSource()
 
-      const source = new EventSource(
-        '/api/torrents/events',
-      )
+      let sessionInstanceId: string | null = null
+      const source = new EventSource(EVENTS_URL)
+      activeSource = source
+      lastAcceptedSnapshotAt = performance.now()
 
-      eventSource = source
+      const isCurrentSource = () => !disposed && activeSource === source
 
       source.onopen = () => {
-        if (disposed || eventSource !== source) return
+        if (!isCurrentSource()) {
+          return
+        }
 
+        reconnectAttempt = 0
+        clearReconnectTimer()
         setConnectionState('connected')
       }
 
+      source.addEventListener('session', event => {
+        if (!isCurrentSource()) {
+          return
+        }
+
+        try {
+          const rawData = (event as MessageEvent).data
+          const payload: unknown = JSON.parse(rawData)
+
+          if (typeof payload !== 'object' || payload === null) {
+            throw new Error('Invalid session event payload')
+          }
+
+          const instanceId = normalizeInstanceId(
+            (payload as Record<string, unknown>).instanceId,
+          )
+
+          if (instanceId === null) {
+            throw new Error('Invalid backend instanceId in session event')
+          }
+
+          sessionInstanceId = instanceId
+
+          onSession?.(instanceId)
+        } catch (error) {
+          console.error('Failed to parse torrent SSE session event:', error)
+        }
+      })
+
       source.addEventListener('torrents', event => {
-        if (disposed || eventSource !== source) return
+        if (!isCurrentSource()) {
+          return
+        }
 
         try {
           const torrents: unknown = JSON.parse(
@@ -61,40 +149,53 @@ export function useTorrentEvents({
           )
 
           if (!Array.isArray(torrents)) {
-            throw new Error(
-              'Invalid torrent event payload',
-            )
+            throw new Error('Invalid torrent event payload')
           }
 
-          onUpdate(
+          const rawEventId = (event as MessageEvent).lastEventId
+          const eventVersion =
+            typeof rawEventId === 'string' && rawEventId.trim().length > 0
+              ? Number(rawEventId)
+              : NaN
+
+          if (!isValidStatisticsVersion(eventVersion)) {
+            console.warn('Ignoring torrent SSE event with invalid version:', rawEventId)
+            return
+          }
+
+          const applied = onUpdate(
             torrents as TorrentWithStatistics[],
+            eventVersion,
+            sessionInstanceId,
           )
 
-          setLastUpdatedAt(Date.now())
+          if (applied === false) {
+            return
+          }
+
+          const updatedAt = Date.now()
+          lastAcceptedSnapshotAt = performance.now()
+          reconnectAttempt = 0
+          clearReconnectTimer()
+          setLastUpdatedAt(updatedAt)
           setConnectionState('connected')
         } catch (error) {
-          console.error(
-            'Failed to parse torrent SSE event:',
-            error,
-          )
+          console.error('Failed to parse torrent SSE event:', error)
         }
       })
 
       source.onerror = () => {
-        if (disposed || eventSource !== source) return
+        if (!isCurrentSource()) {
+          return
+        }
 
-        // Stop native reconnection.
-        source.close()
-        eventSource = null
-
-        setConnectionState('reconnecting')
-
-        // Prevent duplicate reconnect timers.
-        if (reconnectTimer === null) {
-          reconnectTimer = setTimeout(() => {
-            reconnectTimer = null
-            connect()
-          }, RECONNECT_DELAY)
+        if (source.readyState === EventSource.CLOSED) {
+          closeActiveSource()
+          setConnectionState('disconnected')
+          scheduleReconnect()
+        } else {
+          // Keep the EventSource open so the browser retries natively while CONNECTING.
+          setConnectionState('reconnecting')
         }
 
         onError?.()
@@ -102,18 +203,31 @@ export function useTorrentEvents({
     }
 
     connect()
+    const watchdogTimer = setInterval(() => {
+      if (disposed || activeSource === null) {
+        return
+      }
+
+      const elapsedMs = performance.now() - lastAcceptedSnapshotAt
+
+      if (elapsedMs < SSE_STALL_TIMEOUT_MS) {
+        return
+      }
+
+      closeActiveSource()
+      setConnectionState('reconnecting')
+      scheduleReconnect()
+
+      onError?.()
+    }, SSE_WATCHDOG_INTERVAL_MS)
 
     return () => {
       disposed = true
-
-      if (reconnectTimer !== null) {
-        clearTimeout(reconnectTimer)
-      }
-
-      eventSource?.close()
-      eventSource = null
+      clearInterval(watchdogTimer)
+      clearReconnectTimer()
+      closeActiveSource()
     }
-  }, [onUpdate, onError])
+  }, [onUpdate, onSession, onError])
 
   return {
     connectionState,

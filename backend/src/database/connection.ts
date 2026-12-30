@@ -3,7 +3,9 @@ import Database from "better-sqlite3";
 import path from "node:path";
 import fs from "node:fs";
 
-const databaseDirectory = path.resolve(process.cwd(), "data");
+const databaseDirectory = process.env.BITT_DATA_DIR
+  ? path.resolve(process.env.BITT_DATA_DIR)
+  : path.resolve(process.cwd(), "data");
 
 if (!fs.existsSync(databaseDirectory)) {
   fs.mkdirSync(databaseDirectory, { recursive: true });
@@ -27,6 +29,9 @@ db.exec(`
     name TEXT NOT NULL,
     torrent_path TEXT NOT NULL,
     save_path TEXT NOT NULL,
+    total_size TEXT,
+    owned_files_manifest TEXT,
+    storage_owner_token TEXT,
 
     info_hash_v1 TEXT,
     info_hash_v2 TEXT,
@@ -46,6 +51,15 @@ const torrentColumns = db.pragma("table_info(torrents)") as {
   notnull: number;
 }[];
 
+// Persist the exact decimal byte count returned by libtorrent. TEXT avoids
+// precision loss for signed 64-bit sizes in JavaScript SQLite bindings.
+if (!torrentColumns.some((column) => column.name === "total_size")) {
+  db.exec(`
+    ALTER TABLE torrents
+    ADD COLUMN total_size TEXT;
+  `);
+}
+
 const engineIdColumn = torrentColumns.find(
   (column) => column.name === "engine_id"
 );
@@ -61,6 +75,9 @@ if (engineIdColumn?.notnull === 1) {
         name TEXT NOT NULL,
         torrent_path TEXT NOT NULL,
         save_path TEXT NOT NULL,
+        total_size TEXT,
+        owned_files_manifest TEXT,
+        storage_owner_token TEXT,
 
         info_hash_v1 TEXT,
         info_hash_v2 TEXT,
@@ -78,6 +95,7 @@ if (engineIdColumn?.notnull === 1) {
         name,
         torrent_path,
         save_path,
+        total_size,
         desired_state,
         created_at,
         updated_at
@@ -88,6 +106,7 @@ if (engineIdColumn?.notnull === 1) {
         name,
         torrent_path,
         save_path,
+        total_size,
         desired_state,
         created_at,
         updated_at
@@ -121,6 +140,19 @@ if (!updatedColumnNames.includes("info_hash_v2")) {
     ALTER TABLE torrents
     ADD COLUMN info_hash_v2 TEXT;
   `);
+}
+
+const finalTorrentColumns = db.pragma("table_info(torrents)") as {
+  name: string;
+}[];
+const finalColumnNames = finalTorrentColumns.map((column) => column.name);
+
+if (!finalColumnNames.includes("owned_files_manifest")) {
+  db.exec(`ALTER TABLE torrents ADD COLUMN owned_files_manifest TEXT;`);
+}
+
+if (!finalColumnNames.includes("storage_owner_token")) {
+  db.exec(`ALTER TABLE torrents ADD COLUMN storage_owner_token TEXT;`);
 }
 
 export function closeDatabase(): void {

@@ -1,7 +1,10 @@
 
 import type { Request, Response, NextFunction } from "express";
 import { addTorrent, getAllTorrents, getTorrent, resumeTorrent, pauseTorrent, removeTorrent } from "../services/torrent.service.js";
-import {getAllTorrentStatistics} from "../services/statistics.service.js";
+import {
+    BACKEND_INSTANCE_ID,
+    getVersionedTorrentStatistics
+} from "../services/statistics.service.js";
 import { subscribeToTorrentStatistics } from "../services/statistics-stream.service.js";
 
 export async function createTorrent(
@@ -29,12 +32,14 @@ export async function listTorrents(
     next: NextFunction
 ): Promise<void> {
     try {
-        const torrents = await getAllTorrentStatistics();
+        const snapshot = await getVersionedTorrentStatistics();
 
         res.status(200).json({
             success: true,
-            count: torrents.length,
-            data: torrents
+            count: snapshot.torrents.length,
+            instanceId: snapshot.instanceId,
+            version: snapshot.version,
+            data: snapshot.torrents
         });
     } catch (error) {
         next(error);
@@ -126,11 +131,25 @@ export async function deleteTorrentById(
       return;
     }
 
-    await removeTorrent(id);
+        const deleteDownloadedFiles = req.body?.deleteDownloadedFiles;
+        if (
+            deleteDownloadedFiles !== undefined &&
+            typeof deleteDownloadedFiles !== "boolean"
+        ) {
+            res.status(400).json({
+                success: false,
+                message: "deleteDownloadedFiles must be a boolean"
+            });
+            return;
+        }
+
+        await removeTorrent(id, deleteDownloadedFiles === true);
 
     res.status(200).json({
       success: true,
-      message: "Torrent removed successfully"
+            message: deleteDownloadedFiles === true
+                ? "Torrent and owned downloaded files removed successfully"
+                : "Torrent removed successfully; downloaded files were kept"
     });
   } catch (error) {
     next(error);
@@ -151,6 +170,7 @@ export function streamTorrentStatistics(
     res.flushHeaders();
 
     res.write("retry: 3000\n\n");
+    res.write(`event: session\ndata: ${JSON.stringify({ instanceId: BACKEND_INSTANCE_ID })}\n\n`);
 
     subscribeToTorrentStatistics(res);
 }

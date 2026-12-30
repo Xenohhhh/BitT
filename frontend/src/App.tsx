@@ -1,10 +1,12 @@
+
 import './App.css'
-import { useEffect, useMemo, useState, useCallback } from 'react'
+import { useEffect, useMemo, useState, useCallback, useRef } from 'react'
 import {
   formatBytes,
   formatSpeed,
   formatProgress,
 } from './features/torrents/utils/torrent.formatters'
+import type { TorrentConnectionState } from './features/torrents/hooks/useTorrentEvents'
 import {
   addTorrent,
   getTorrents,
@@ -21,14 +23,69 @@ import type {
 
 import {
   getTorrentDisplayStatus,
+  getTorrentErrorMessage,
+  shouldResumeTorrent,
 } from './features/torrents/utils/torrent.status'
 
 import { useTorrentEvents } from './features/torrents/hooks/useTorrentEvents'
+import {
+  acceptSnapshotWithReason,
+  activateBackendInstanceWithReason,
+  createSnapshotOrderState,
+} from './features/torrents/utils/snapshot.ordering'
+
+const CONNECTION_ERROR_MESSAGE = 'Unable to connect to the BitT backend.'
+const RECONNECT_ERROR_MESSAGE = 'Unable to refresh torrent data after reconnecting.'
+
+function clearTransientConnectionError(previous: string): string {
+  return previous === CONNECTION_ERROR_MESSAGE ||
+    previous === RECONNECT_ERROR_MESSAGE
+    ? ''
+    : previous
+}
 
 type Filter = 'all' | 'active' | 'paused'
 
+function getAddTorrentErrorMessage(error: unknown): string {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'response' in error &&
+    typeof error.response === 'object' &&
+    error.response !== null &&
+    'data' in error.response &&
+    typeof error.response.data === 'object' &&
+    error.response.data !== null &&
+    'message' in error.response.data &&
+    typeof error.response.data.message === 'string'
+  ) {
+    return error.response.data.message
+  }
+
+  return error instanceof Error
+    ? error.message
+    : 'Failed to add torrent.'
+}
+
+function getRequestErrorMessage(error: unknown, fallback: string): string {
+  if (
+    typeof error === 'object' && error !== null &&
+    'response' in error && typeof error.response === 'object' &&
+    error.response !== null && 'data' in error.response &&
+    typeof error.response.data === 'object' && error.response.data !== null &&
+    'message' in error.response.data && typeof error.response.data.message === 'string'
+  ) {
+    return error.response.data.message
+  }
+
+  return error instanceof Error ? error.message : fallback
+}
+
 function App() {
   const [torrents, setTorrents] = useState<TorrentWithStatistics[]>([])
+  const snapshotOrderRef = useRef(createSnapshotOrderState())
+  const previousConnectionState = useRef<TorrentConnectionState>('connecting')
+
   const [filter, setFilter] = useState<Filter>('all')
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(true)
@@ -38,11 +95,16 @@ function App() {
   const [showAdd, setShowAdd] = useState(false)
   const [torrentPath, setTorrentPath] = useState('')
   const [savePath, setSavePath] = useState('')
+  const [defaultDownloadPath, setDefaultDownloadPath] = useState('')
   const [adding, setAdding] = useState(false)
+  const [addError, setAddError] = useState('')
+  const searchInputRef = useRef<HTMLInputElement>(null)
 
   const [selectedTorrent, setSelectedTorrent] =
     useState<TorrentDetails | null>(null)
   const [showDetails, setShowDetails] = useState(false)
+  const [removalTarget, setRemovalTarget] = useState<TorrentWithStatistics | null>(null)
+  const [confirmDeleteFiles, setConfirmDeleteFiles] = useState(false)
 
   const liveSelectedTorrent = useMemo(() => {
     if (!selectedTorrent) {
@@ -54,17 +116,29 @@ function App() {
     ) ?? null
   }, [torrents, selectedTorrent])
 
+  // Handle backend session announcements from SSE.
+  const handleBackendSession = useCallback((instanceId: string) => {
+    activateBackendInstanceWithReason(snapshotOrderRef.current, instanceId)
+  }, [])
+
   // Handle incoming SSE updates.
   const handleTorrentUpdate = useCallback(
-    (updatedTorrents: TorrentWithStatistics[]) => {
+    (
+      updatedTorrents: TorrentWithStatistics[],
+      version: number,
+      instanceId: string | null,
+    ): boolean => {
+      const decision = acceptSnapshotWithReason(snapshotOrderRef.current, { instanceId, version })
+      if (!decision.accepted) {
+        return false
+      }
+
       setTorrents(updatedTorrents)
       setLoading(false)
 
-      setError(previous =>
-        previous === 'Unable to connect to the BitT backend.'
-          ? ''
-          : previous,
-      )
+      setError(clearTransientConnectionError)
+
+      return true
     },
     [],
   )
@@ -72,7 +146,94 @@ function App() {
   // Establish the SSE connection.
   const { connectionState, lastUpdatedAt } = useTorrentEvents({
     onUpdate: handleTorrentUpdate,
+    onSession: handleBackendSession,
   })
+
+  // Refresh the snapshot when the SSE connection recovers.
+  useEffect(() => {
+    const previousState = previousConnectionState.current
+    previousConnectionState.current = connectionState
+
+    if (previousState !== connectionState) {
+      console.info(`Torrent event connection: ${previousState} -> ${connectionState}`)
+    }
+
+    const hasReconnected =
+      previousState === 'reconnecting' ||
+      previousState === 'disconnected'
+
+    if (connectionState !== 'connected' || !hasReconnected) {
+      return
+    }
+
+    let cancelled = false
+
+    async function refreshAfterReconnect() {
+      try {
+        const snapshot = await getTorrents()
+
+        if (cancelled) {
+          return
+        }
+
+        const decision = acceptSnapshotWithReason(snapshotOrderRef.current, {
+          instanceId: snapshot.instanceId,
+          version: snapshot.version,
+        })
+        if (decision.accepted) {
+          setTorrents(snapshot.torrents)
+        }
+
+        setLoading(false)
+        setError(clearTransientConnectionError)
+      } catch (err) {
+        if (!cancelled) {
+          console.error('Torrent refresh after SSE reconnect failed:', err)
+          setError(previous => previous || RECONNECT_ERROR_MESSAGE)
+        }
+      }
+    }
+
+    void refreshAfterReconnect()
+
+    return () => {
+      cancelled = true
+    }
+  }, [connectionState])
+
+  useEffect(() => {
+    function handleSearchShortcut(event: KeyboardEvent) {
+      const isMacOS = /Mac|iPhone|iPad/.test(navigator.platform)
+      const modifierPressed = isMacOS
+        ? event.metaKey && !event.ctrlKey
+        : event.ctrlKey && !event.metaKey
+
+      if (
+        event.key.toLowerCase() !== 'k' ||
+        !modifierPressed ||
+        event.altKey ||
+        event.shiftKey
+      ) {
+        return
+      }
+
+      const searchInput = searchInputRef.current
+
+      if (!searchInput) {
+        return
+      }
+
+      event.preventDefault()
+      searchInput.focus()
+      searchInput.select()
+    }
+
+    window.addEventListener('keydown', handleSearchShortcut, true)
+
+    return () => {
+      window.removeEventListener('keydown', handleSearchShortcut, true)
+    }
+  }, [])
 
   const [currentTime, setCurrentTime] = useState(Date.now)
 
@@ -110,39 +271,78 @@ function App() {
       ? 'connection-reconnecting'
       : `connection-${connectionState}`
 
-  // Load initial torrent data.
+  // Load torrent data.
   async function loadTorrents() {
     try {
-      const data = await getTorrents()
+      const snapshot = await getTorrents()
 
-      setTorrents(data)
-      setError('')
+      const decision = acceptSnapshotWithReason(snapshotOrderRef.current, {
+        instanceId: snapshot.instanceId,
+        version: snapshot.version,
+      })
+      if (decision.accepted) {
+        setTorrents(snapshot.torrents)
+      }
+
+      setError(clearTransientConnectionError)
     } catch {
-      setError('Unable to connect to the BitT backend.')
+      setError(CONNECTION_ERROR_MESSAGE)
     } finally {
       setLoading(false)
     }
   }
 
+  // Initial torrent data.
   useEffect(() => {
     let cancelled = false
 
     getTorrents()
-      .then(data => {
+      .then(snapshot => {
         if (!cancelled) {
-          setTorrents(data)
-          setError('')
+          const decision = acceptSnapshotWithReason(snapshotOrderRef.current, {
+            instanceId: snapshot.instanceId,
+            version: snapshot.version,
+          })
+          if (decision.accepted) {
+            setTorrents(snapshot.torrents)
+          }
+
+          setError(clearTransientConnectionError)
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setError('Unable to connect to the BitT backend.')
+          setError(CONNECTION_ERROR_MESSAGE)
         }
       })
       .finally(() => {
         if (!cancelled) {
           setLoading(false)
         }
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // Get the default download directory from Electron.
+  useEffect(() => {
+    if (typeof window.desktop === 'undefined') {
+      return
+    }
+
+    let cancelled = false
+
+    window.desktop.dialogs.getDefaultDownloadDirectory()
+      .then(directory => {
+        if (!cancelled && directory) {
+          setDefaultDownloadPath(directory)
+          setSavePath(previous => previous || directory)
+        }
+      })
+      .catch(() => {
+        // Manual paths remain available if the desktop lookup fails.
       })
 
     return () => {
@@ -203,6 +403,8 @@ function App() {
 
     if (!torrentPath.trim() || !savePath.trim()) return
 
+    setAddError('')
+
     try {
       setAdding(true)
 
@@ -212,18 +414,73 @@ function App() {
       })
 
       setTorrentPath('')
-      setSavePath('')
+      setSavePath(defaultDownloadPath)
+      setAddError('')
       setShowAdd(false)
 
       await loadTorrents()
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Failed to add torrent.',
-      )
+      setAddError(getAddTorrentErrorMessage(err))
     } finally {
       setAdding(false)
+    }
+  }
+
+  async function handleBrowseTorrent() {
+    setAddError('')
+
+    if (typeof window.desktop === 'undefined') {
+      setAddError('Native torrent file selection is only available in the desktop app.')
+      return
+    }
+
+    try {
+      const result = await window.desktop.dialogs.openTorrentFile()
+
+      if (result.status === 'canceled') return
+
+      if (result.status === 'error') {
+        setAddError(result.message || 'Unable to select a torrent file.')
+        return
+      }
+
+      if (!result.path?.trim() || !result.path.toLowerCase().endsWith('.torrent')) {
+        setAddError('Select a valid .torrent file.')
+        return
+      }
+
+      setTorrentPath(result.path)
+    } catch {
+      setAddError('Unable to open the torrent file picker.')
+    }
+  }
+
+  async function handleBrowseDownloadDirectory() {
+    setAddError('')
+
+    if (typeof window.desktop === 'undefined') {
+      setAddError('Native download folder selection is only available in the desktop app.')
+      return
+    }
+
+    try {
+      const result = await window.desktop.dialogs.openDownloadDirectory()
+
+      if (result.status === 'canceled') return
+
+      if (result.status === 'error') {
+        setAddError(result.message || 'Unable to select a download directory.')
+        return
+      }
+
+      if (!result.path?.trim()) {
+        setAddError('Select a valid download directory.')
+        return
+      }
+
+      setSavePath(result.path)
+    } catch {
+      setAddError('Unable to open the download folder picker.')
     }
   }
 
@@ -232,10 +489,10 @@ function App() {
     try {
       setBusyId(torrent.id)
 
-      if (torrent.desired_state === 'active') {
-        await pauseTorrent(torrent.id)
-      } else {
+      if (shouldResumeTorrent(torrent)) {
         await resumeTorrent(torrent.id)
+      } else {
+        await pauseTorrent(torrent.id)
       }
 
       await loadTorrents()
@@ -247,20 +504,23 @@ function App() {
   }
 
   // Remove torrent.
-  async function handleRemove(torrent: TorrentWithStatistics) {
-    const confirmed = window.confirm(
-      `Remove "${torrent.name}" from BitT?\n\nDownloaded files will not be deleted.`,
-    )
-
-    if (!confirmed) return
-
+  async function handleRemove(
+    torrent: TorrentWithStatistics,
+    deleteDownloadedFiles = false,
+  ) {
     try {
       setBusyId(torrent.id)
 
-      await removeTorrent(torrent.id)
+      await removeTorrent(torrent.id, deleteDownloadedFiles)
+      setRemovalTarget(null)
+      setConfirmDeleteFiles(false)
+
       await loadTorrents()
-    } catch {
-      setError(`Failed to remove ${torrent.name}.`)
+    } catch (requestError) {
+      setError(getRequestErrorMessage(
+        requestError,
+        `Failed to remove ${torrent.name}. The torrent record and files were kept where possible.`,
+      ))
     } finally {
       setBusyId(null)
     }
@@ -283,10 +543,10 @@ function App() {
     label: string
     icon: string
   }[] = [
-      { id: 'all', label: 'All Torrents', icon: '▤' },
-      { id: 'active', label: 'Active', icon: '↗' },
-      { id: 'paused', label: 'Paused', icon: 'Ⅱ' },
-    ]
+    { id: 'all', label: 'All Torrents', icon: '▤' },
+    { id: 'active', label: 'Active', icon: '↗' },
+    { id: 'paused', label: 'Paused', icon: 'Ⅱ' },
+  ]
 
   return (
     <div className="app-shell">
@@ -322,9 +582,7 @@ function App() {
 
         <div className="sidebar-bottom">
           <div className="engine-status">
-            <span
-              className={`status-dot ${connectionClass}`}
-            />
+            <span className={`status-dot ${connectionClass}`} />
             <span>{connectionLabel}</span>
           </div>
 
@@ -354,6 +612,7 @@ function App() {
               <span>⌕</span>
 
               <input
+                ref={searchInputRef}
                 value={search}
                 onChange={e => setSearch(e.target.value)}
                 placeholder="Search torrents..."
@@ -364,7 +623,10 @@ function App() {
 
             <button
               className="primary-button"
-              onClick={() => setShowAdd(true)}
+              onClick={() => {
+                setAddError('')
+                setShowAdd(true)
+              }}
             >
               <span>＋</span> Add Torrent
             </button>
@@ -444,7 +706,10 @@ function App() {
                         {!search && !statisticsStale && filter === 'all' && (
                           <button
                             className="primary-button"
-                            onClick={() => setShowAdd(true)}
+                            onClick={() => {
+                              setAddError('')
+                              setShowAdd(true)
+                            }}
                           >
                             ＋ Add Torrent
                           </button>
@@ -471,31 +736,37 @@ function App() {
                       </td>
 
                       <td>
-                        <span
-                          className={`status-pill ${getTorrentDisplayStatus(torrent).className
-                            }`}
-                        >
-                          <span className="status-dot" />
-
-                          {getTorrentDisplayStatus(torrent).label}
-                        </span>
+                        <div className="torrent-status-cell">
+                          <span
+                            className={`status-pill ${getTorrentDisplayStatus(torrent).className}`}
+                          >
+                            <span className="status-dot" />
+                            {getTorrentDisplayStatus(torrent).label}
+                          </span>
+                          {getTorrentErrorMessage(torrent) && (
+                            <small className="torrent-error-message">
+                              {getTorrentErrorMessage(torrent)}
+                            </small>
+                          )}
+                        </div>
                       </td>
 
-                      {/* PROGRESS */}
                       <td>
                         {torrent.engineStatus ? (
                           <div className="torrent-progress">
                             <div className="progress-label">
-                              {formatProgress(torrent.engineStatus.progress)}
+                              {torrent.engineStatus.checking
+                                ? 'Checking files…'
+                                : formatProgress(torrent.engineStatus.progress)}
                             </div>
 
                             <div className="progress-track">
                               <div
                                 className="progress-fill"
                                 style={{
-                                  width: formatProgress(
-                                    torrent.engineStatus.progress,
-                                  ),
+                                  width: torrent.engineStatus.checking
+                                    ? '0%'
+                                    : formatProgress(torrent.engineStatus.progress),
                                 }}
                               />
                             </div>
@@ -511,33 +782,26 @@ function App() {
                         )}
                       </td>
 
-                      {/* DOWNLOAD SPEED */}
                       <td className="metric-value download-speed">
                         {torrent.engineStatus
                           ? formatSpeed(torrent.engineStatus.downloadRate)
                           : '—'}
                       </td>
 
-                      {/* UPLOAD SPEED */}
                       <td className="metric-value upload-speed">
                         {torrent.engineStatus
                           ? formatSpeed(torrent.engineStatus.uploadRate)
                           : '—'}
                       </td>
 
-                      {/* TOTAL SIZE */}
                       <td className="metric-value">
-                        {torrent.engineStatus
-                          ? formatBytes(torrent.engineStatus.total)
-                          : '—'}
+                        {formatBytes(torrent.total_size)}
                       </td>
 
-                      {/* CONNECTED PEERS */}
                       <td className="metric-value peer-count">
                         {torrent.engineStatus?.connectedPeers ?? '—'}
                       </td>
 
-                      {/* CONNECTED SEEDS */}
                       <td className="metric-value seed-count">
                         {torrent.engineStatus?.connectedSeeds ?? '—'}
                       </td>
@@ -546,16 +810,12 @@ function App() {
                         <div className="row-actions">
                           <button
                             disabled={busyId === torrent.id}
-                            title={
-                              torrent.desired_state === 'active'
-                                ? 'Pause'
-                                : 'Resume'
-                            }
+                            title={shouldResumeTorrent(torrent) ? 'Resume' : 'Pause'}
                             onClick={() => void handleToggle(torrent)}
                           >
                             {busyId === torrent.id
                               ? '…'
-                              : torrent.desired_state === 'active'
+                              : !shouldResumeTorrent(torrent)
                                 ? 'Ⅱ'
                                 : '▶'}
                           </button>
@@ -568,8 +828,12 @@ function App() {
                           </button>
 
                           <button
+                            disabled={busyId === torrent.id}
                             title="Remove"
-                            onClick={() => void handleRemove(torrent)}
+                            onClick={() => {
+                              setConfirmDeleteFiles(false)
+                              setRemovalTarget(torrent)
+                            }}
                           >
                             ×
                           </button>
@@ -586,9 +850,7 @@ function App() {
         {/* BOTTOM STATUS BAR */}
         <footer className="bottom-bar">
           <div className="bottom-item">
-            <span
-              className={`status-dot ${connectionClass}`}
-            />
+            <span className={`status-dot ${connectionClass}`} />
             <span>{connectionLabel}</span>
           </div>
 
@@ -627,6 +889,96 @@ function App() {
         </footer>
       </main>
 
+      {removalTarget && (
+        <div
+          className="modal-overlay"
+          role="presentation"
+          onMouseDown={event => {
+            if (event.target === event.currentTarget && busyId !== removalTarget.id) {
+              setRemovalTarget(null)
+              setConfirmDeleteFiles(false)
+            }
+          }}
+        >
+          <section className="modal" role="dialog" aria-modal="true" aria-labelledby="remove-torrent-title">
+            <div className="modal-header">
+              <div>
+                <span className="eyebrow">REMOVE TORRENT</span>
+                <h3 id="remove-torrent-title">{removalTarget.name}</h3>
+              </div>
+
+              <button
+                type="button"
+                aria-label="Close remove options"
+                disabled={busyId === removalTarget.id}
+                onClick={() => {
+                  setRemovalTarget(null)
+                  setConfirmDeleteFiles(false)
+                }}
+              >×</button>
+            </div>
+
+            {confirmDeleteFiles ? (
+              <>
+                <p className="removal-warning" role="alert">
+                  Permanently delete downloaded files for <strong>{removalTarget.name}</strong> from:
+                  <span>{removalTarget.save_path}</span>
+                  This cannot be undone. Only BitT-owned files listed in this torrent’s metadata will be deleted.
+                </p>
+
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={busyId === removalTarget.id}
+                    onClick={() => setConfirmDeleteFiles(false)}
+                  >
+                    Cancel file deletion
+                  </button>
+
+                  <button
+                    type="button"
+                    className="danger-button"
+                    disabled={busyId === removalTarget.id}
+                    onClick={() => void handleRemove(removalTarget, true)}
+                  >
+                    {busyId === removalTarget.id ? 'Removing…' : 'Permanently delete files'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p>Choose what to remove. Keeping downloaded files is the safe default.</p>
+
+                <p className="removal-save-path">
+                  Download location: <strong>{removalTarget.save_path}</strong>
+                </p>
+
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={busyId === removalTarget.id}
+                    onClick={() => void handleRemove(removalTarget, false)}
+                  >
+                    {busyId === removalTarget.id ? 'Removing…' : 'Remove torrent only'}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="danger-button"
+                    disabled={busyId === removalTarget.id}
+                    onClick={() => setConfirmDeleteFiles(true)}
+                  >
+                    Remove torrent and downloaded files
+                  </button>
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      )}
+
       {/* ADD TORRENT DIALOG */}
       {showAdd && (
         <div
@@ -646,47 +998,86 @@ function App() {
 
               <button
                 className="close-button"
-                onClick={() => setShowAdd(false)}
+                onClick={() => {
+                  setAddError('')
+                  setShowAdd(false)
+                }}
               >
                 ×
               </button>
             </div>
 
             <form onSubmit={handleAddTorrent}>
+              {addError && (
+                <div className="form-error-banner" role="alert">
+                  <span>{addError}</span>
+
+                  <button
+                    type="button"
+                    aria-label="Dismiss add torrent error"
+                    onClick={() => setAddError('')}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
               <label>
                 Torrent file path
 
-                <input
-                  autoFocus
-                  value={torrentPath}
-                  onChange={e => setTorrentPath(e.target.value)}
-                  placeholder="C:\Downloads\example.torrent"
-                  required
-                />
+                <div className="path-picker-row">
+                  <input
+                    autoFocus
+                    value={torrentPath}
+                    onChange={e => setTorrentPath(e.target.value)}
+                    placeholder="C:\Downloads\example.torrent"
+                    required
+                  />
+
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={handleBrowseTorrent}
+                  >
+                    Browse
+                  </button>
+                </div>
               </label>
 
               <label>
                 Download destination
 
-                <input
-                  value={savePath}
-                  onChange={e => setSavePath(e.target.value)}
-                  placeholder="D:\Downloads"
-                  required
-                />
+                <div className="path-picker-row">
+                  <input
+                    value={savePath}
+                    onChange={e => setSavePath(e.target.value)}
+                    placeholder="D:\Downloads"
+                    required
+                  />
+
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={handleBrowseDownloadDirectory}
+                  >
+                    Browse
+                  </button>
+                </div>
               </label>
 
               <p className="form-note">
-                Enter the full paths accessible to the backend machine.
-                Magnet links and native file selection will be added
-                with the desktop integration.
+                Enter the full paths accessible to the backend machine or use
+                Browse to select them with the desktop file and folder pickers.
               </p>
 
               <div className="modal-actions">
                 <button
                   type="button"
                   className="secondary-button"
-                  onClick={() => setShowAdd(false)}
+                  onClick={() => {
+                    setAddError('')
+                    setShowAdd(false)
+                  }}
                 >
                   Cancel
                 </button>
@@ -776,29 +1167,35 @@ function App() {
               </span>
             </div>
 
-            <div className="details-section-heading">
+            <div className="details-section_heading">
               {statisticsStale ? 'Last Known Statistics' : 'Live Statistics'}
             </div>
 
             <div className="detail-row">
               <span>Engine status</span>
               <span
-                className={`status-pill ${getTorrentDisplayStatus(liveSelectedTorrent).className
-                  }`}
+                className={`status-pill ${getTorrentDisplayStatus(liveSelectedTorrent).className}`}
               >
                 <span className="status-dot" />
                 {getTorrentDisplayStatus(liveSelectedTorrent).label}
               </span>
             </div>
 
+            {getTorrentErrorMessage(liveSelectedTorrent) && (
+              <div className="detail-row torrent-error-detail">
+                <span>Torrent error</span>
+                <span>{getTorrentErrorMessage(liveSelectedTorrent)}</span>
+              </div>
+            )}
+
             <div className="detail-row">
               <span>Progress</span>
               <span>
-                {liveSelectedTorrent.engineStatus
-                  ? formatProgress(
-                    liveSelectedTorrent.engineStatus.progress,
-                  )
-                  : '—'}
+                {liveSelectedTorrent.engineStatus?.checking
+                  ? 'Checking files…'
+                  : liveSelectedTorrent.engineStatus
+                    ? formatProgress(liveSelectedTorrent.engineStatus.progress)
+                    : '—'}
               </span>
             </div>
 
@@ -806,31 +1203,21 @@ function App() {
               <span>Downloaded</span>
               <span>
                 {liveSelectedTorrent.engineStatus
-                  ? formatBytes(
-                    liveSelectedTorrent.engineStatus.totalWantedDone,
-                  )
+                  ? formatBytes(liveSelectedTorrent.engineStatus.totalWantedDone)
                   : '—'}
               </span>
             </div>
 
             <div className="detail-row">
               <span>Total size</span>
-              <span>
-                {liveSelectedTorrent.engineStatus
-                  ? formatBytes(
-                    liveSelectedTorrent.engineStatus.total,
-                  )
-                  : '—'}
-              </span>
+              <span>{formatBytes(liveSelectedTorrent.total_size)}</span>
             </div>
 
             <div className="detail-row">
               <span>Download speed</span>
               <span className="download-speed">
                 {liveSelectedTorrent.engineStatus
-                  ? formatSpeed(
-                    liveSelectedTorrent.engineStatus.downloadRate,
-                  )
+                  ? formatSpeed(liveSelectedTorrent.engineStatus.downloadRate)
                   : '—'}
               </span>
             </div>
@@ -839,9 +1226,7 @@ function App() {
               <span>Upload speed</span>
               <span className="upload-speed">
                 {liveSelectedTorrent.engineStatus
-                  ? formatSpeed(
-                    liveSelectedTorrent.engineStatus.uploadRate,
-                  )
+                  ? formatSpeed(liveSelectedTorrent.engineStatus.uploadRate)
                   : '—'}
               </span>
             </div>

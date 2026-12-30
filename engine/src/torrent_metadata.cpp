@@ -1,5 +1,5 @@
 #include <cstddef>
-
+#include <algorithm>
 #include "torrent_metadata.hpp"
 #include <sstream>
 #include <iostream>
@@ -59,7 +59,9 @@ json inspectTorrent(const std::string &torrentPath)
     json metadata;
 
     metadata["name"] = ti.name();
-    metadata["totalSize"] = ti.total_size();
+    // Send 64-bit byte counts as decimal strings so JSON/JavaScript clients do
+    // not lose precision for torrents larger than Number.MAX_SAFE_INTEGER.
+    metadata["totalSize"] = std::to_string(ti.total_size());
     metadata["pieceCount"] = ti.num_pieces();
     metadata["pieceLength"] = ti.piece_length();
     metadata["infoHashes"] = infoHashes;
@@ -74,8 +76,18 @@ json inspectTorrent(const std::string &torrentPath)
     {
         json file;
 
-        file["path"] = fs.file_path(fileIndex);
-        file["size"] = fs.file_size(fileIndex);
+        std::string manifestPath = fs.file_path(fileIndex);
+
+#ifdef _WIN32
+        std::replace(
+            manifestPath.begin(),
+            manifestPath.end(),
+            '\\',
+            '/');
+#endif
+
+        file["path"] = manifestPath;
+        file["size"] = std::to_string(fs.file_size(fileIndex));
 
         metadata["files"].push_back(file);
     }

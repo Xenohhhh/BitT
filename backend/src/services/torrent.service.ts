@@ -11,7 +11,21 @@ import type {
     TorrentRecord
 } from "../repositories/torrent.repository.js";
 
+import {
+    normalizeEngineTorrentStatus
+} from "./statistics.service.js";
+import {
+    inspectTorrentMetadata,
+    ensureTorrentTotalSize
+} from "./torrent-metadata.service.js";
+
 import { db } from "../database/connection.js";
+import {
+    abandonOwnedTorrentStorage,
+    createOwnedTorrentStorage,
+    deleteOwnedTorrentFiles,
+    serializeOwnedManifest
+} from "./owned-torrent-storage.service.js";
 
 // Application-level error with an HTTP-compatible status code.
 export class TorrentServiceError extends Error {
@@ -37,17 +51,6 @@ interface EngineAddResult {
     alreadyExists: boolean;
 }
 
-interface TorrentInspectionResult {
-    success: boolean;
-    metadata: {
-        name: string;
-        infoHashes: {
-            v1?: string | undefined;
-            v2?: string | undefined;
-        };
-    };
-}
-
 function isObject(
     value: unknown
 ): value is Record<string, unknown> {
@@ -69,56 +72,6 @@ function validatePath(
     }
 
     return value.trim();
-}
-
-function validateTorrentInspection(
-    response: unknown
-): TorrentInspectionResult {
-    if (!isObject(response) || response.success !== true) {
-        throw new TorrentServiceError(
-            "Failed to inspect torrent metadata",
-            400
-        );
-    }
-
-    const metadata = response.metadata;
-
-    if (!isObject(metadata) || typeof metadata.name !== "string") {
-        throw new Error("Invalid torrent inspection metadata");
-    }
-
-    const infoHashes = metadata.infoHashes;
-
-    if (!isObject(infoHashes)) {
-        throw new Error("Torrent info hashes are missing");
-    }
-
-    const v1 = infoHashes.v1;
-    const v2 = infoHashes.v2;
-
-    if (
-        (v1 !== undefined &&
-            (typeof v1 !== "string" || !/^[a-fA-F0-9]{40}$/.test(v1))) ||
-        (v2 !== undefined &&
-            (typeof v2 !== "string" || !/^[a-fA-F0-9]{64}$/.test(v2)))
-    ) {
-        throw new Error("Invalid torrent info hash format");
-    }
-
-    if (v1 === undefined && v2 === undefined) {
-        throw new Error("Torrent does not contain a valid info hash");
-    }
-
-    return {
-        success: true,
-        metadata: {
-            name: metadata.name,
-            infoHashes: {
-                v1: v1 as string | undefined,
-                v2: v2 as string | undefined
-            }
-        }
-    };
 }
 
 function validateEngineAddResult(
@@ -182,16 +135,7 @@ export async function addTorrent(
     );
 
     // Inspect the torrent before adding it to the engine.
-    const inspectionResponse = await sendEngineRequest(
-        "inspect_torrent",
-        {
-            torrentPath
-        }
-    );
-
-    const inspectionResult = validateTorrentInspection(
-        inspectionResponse
-    );
+    const inspectionResult = await inspectTorrentMetadata(torrentPath);
 
     const infoHashV1 =
         inspectionResult.metadata.infoHashes.v1 ?? null;
@@ -212,20 +156,26 @@ export async function addTorrent(
         );
     }
 
-    // Second layer of duplicate protection: C++ engine.
-    const response = await sendEngineRequest(
-        "add_torrent",
-        {
-            torrentPath,
-            savePath
-        }
-    );
+    const ownedManifest = serializeOwnedManifest(inspectionResult.metadata.files);
+    const ownedStorage = await createOwnedTorrentStorage(savePath, ownedManifest);
+    let engineResult: EngineAddResult;
 
-    const engineResult = validateEngineAddResult(response);
+    try {
+        const response = await sendEngineRequest("add_torrent", {
+            torrentPath,
+            savePath: ownedStorage.savePath
+        });
+        engineResult = validateEngineAddResult(response);
+    } catch (error) {
+        await abandonOwnedTorrentStorage(ownedStorage.savePath, ownedStorage.ownerToken)
+            .catch((cleanupError) => console.error("Failed to clean up unused torrent storage:", cleanupError));
+        throw error;
+    }
 
     // The engine found an existing torrent.
     // Do not create another SQLite record or remove its engine handle.
     if (engineResult.alreadyExists) {
+        await abandonOwnedTorrentStorage(ownedStorage.savePath, ownedStorage.ownerToken);
         throw new TorrentServiceError(
             "This torrent already exists in the engine",
             409
@@ -242,7 +192,10 @@ export async function addTorrent(
             engine_id: engineResult.torrentId,
             name: engineResult.name,
             torrent_path: torrentPath,
-            save_path: savePath,
+            save_path: ownedStorage.savePath,
+            total_size: inspectionResult.metadata.totalSize,
+            owned_files_manifest: ownedStorage.manifest,
+            storage_owner_token: ownedStorage.ownerToken,
             info_hash_v1: infoHashV1,
             info_hash_v2: infoHashV2
         });
@@ -265,6 +218,9 @@ export async function addTorrent(
             }
         }
 
+        await abandonOwnedTorrentStorage(ownedStorage.savePath, ownedStorage.ownerToken)
+            .catch((cleanupError) => console.error("Failed to clean up torrent storage after database failure:", cleanupError));
+
         throw databaseError;
     }
 }
@@ -276,20 +232,23 @@ export function getAllTorrents(): TorrentRecord[] {
 
 // Retrieve one torrent and its current engine status.
 export async function getTorrent(id: string) {
-    const torrent = torrentRepository.findById(id);
+    const foundTorrent = torrentRepository.findById(id);
 
-    if (!torrent) {
-        throw new TorrentServiceError(
-            "Torrent not found",
-            404
-        );
+    if (!foundTorrent) {
+        throw new TorrentServiceError("Torrent not found", 404);
     }
 
-    const engineStatus = await sendEngineRequest(
+    const torrent = await ensureTorrentTotalSize(foundTorrent);
+
+    const engineStatusResponse = await sendEngineRequest(
         "get_torrent_status",
         {
             torrentId: torrent.engine_id
         }
+    );
+
+    const engineStatus = normalizeEngineTorrentStatus(
+        engineStatusResponse
     );
 
     return {
@@ -367,10 +326,10 @@ export async function resumeTorrent(
     return updatedTorrent;
 }
 
-// Remove a torrent from the engine and database.
-// Downloaded files are not explicitly deleted.
+// Remove a torrent, optionally deleting files with verified BitT ownership.
 export async function removeTorrent(
-    id: string
+    id: string,
+    deleteDownloadedFiles = false
 ): Promise<void> {
     const torrent = torrentRepository.findById(id);
 
@@ -381,6 +340,13 @@ export async function removeTorrent(
         );
     }
 
+    if (deleteDownloadedFiles && (!torrent.storage_owner_token || !torrent.owned_files_manifest)) {
+        throw new TorrentServiceError(
+            "Downloaded-file ownership cannot be proven for this torrent. Remove it without deleting files.",
+            409
+        );
+    }
+
     await sendEngineRequest(
         "remove_torrent",
         {
@@ -388,9 +354,39 @@ export async function removeTorrent(
         }
     );
 
+    if (deleteDownloadedFiles) {
+        try {
+            await deleteOwnedTorrentFiles(
+                torrent.save_path,
+                torrent.storage_owner_token!,
+                torrent.owned_files_manifest!
+            );
+        } catch (deletionError) {
+            try {
+                const addResponse = await sendEngineRequest("add_torrent", {
+                    torrentPath: torrent.torrent_path,
+                    savePath: torrent.save_path
+                });
+                const restored = validateEngineAddResult(addResponse);
+                torrentRepository.updateEngineId(id, restored.torrentId);
+                if (torrent.desired_state === "active") {
+                    await sendEngineRequest("resume_torrent", { torrentId: restored.torrentId });
+                }
+            } catch (restoreError) {
+                torrentRepository.clearEngineId(id);
+                console.error("Failed to restore torrent after file-deletion failure:", restoreError);
+            }
+            throw new TorrentServiceError(
+                deletionError instanceof Error ? deletionError.message : "Failed to delete owned torrent files",
+                500
+            );
+        }
+    }
+
     const deleted = torrentRepository.deleteById(id);
 
     if (!deleted) {
+        torrentRepository.clearEngineId(id);
         throw new Error(
             "Torrent was removed from engine but database deletion failed"
         );
